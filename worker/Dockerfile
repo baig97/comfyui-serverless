@@ -5,12 +5,12 @@
 #
 # Optional build args:
 #   --build-arg COMFYUI_REF=master
-#   --build-arg CUDA_VERSION=12.4.1
-#   --build-arg CUDA_FLAVOR=runtime   # Use `devel` if custom nodes need nvcc compilation
+#   --build-arg CUDA_VERSION=12.8.1
+#   --build-arg CUDA_FLAVOR=base   # Smallest & fastest cold start (PyTorch cu128 wheels bundle CUDA/cuDNN); use `devel` if custom nodes compile C++/CUDA
 
-ARG CUDA_VERSION=12.4.1
-ARG CUDA_FLAVOR=runtime
-FROM nvidia/cuda:${CUDA_VERSION}-cudnn-${CUDA_FLAVOR}-ubuntu22.04
+ARG CUDA_VERSION=12.8.1
+ARG CUDA_FLAVOR=base
+FROM nvidia/cuda:${CUDA_VERSION}-${CUDA_FLAVOR}-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -38,8 +38,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1 \
     && python3 -m pip install --upgrade pip setuptools wheel
 
-# Install PyTorch (CUDA 12.4 wheel index; adjust if changing CUDA_VERSION)
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124
+# Install PyTorch (CUDA 12.8 wheel index for PyTorch >= 2.7 required by latest ComfyUI / comfy_kitchen)
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu128
 RUN pip install --index-url "${TORCH_INDEX_URL}" \
     torch torchvision torchaudio
 
@@ -81,6 +81,9 @@ RUN pip freeze | grep -iE '^(torch|torchvision|torchaudio|xformers|triton|nvidia
 
 # Append persistent Network Volume runtime site-packages AFTER baked system site-packages
 RUN python3 -c "import site, pathlib; sp = pathlib.Path(site.getsitepackages()[0]); (sp / 'runpod_volume_overlay.pth').write_text('/runpod-volume/runtime/site-packages\n')"
+
+# Build-time smoke test: catch PyTorch / comfy_kitchen / RunPod SDK incompatibilities before publishing
+RUN python3 -c "import torch, comfy_kitchen, runpod; print('Worker runtime OK: torch', torch.__version__, 'cuda', torch.version.cuda, 'runpod', runpod.__version__)"
 
 COPY worker/extra_model_paths.yaml /worker/extra_model_paths.yaml
 COPY worker/handler.py /worker/handler.py

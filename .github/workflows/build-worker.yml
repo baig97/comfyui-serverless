@@ -16,11 +16,12 @@ on:
         default: "master"
         type: string
       cuda_flavor:
-        description: "CUDA image flavor ('runtime' is smaller; use 'devel' if custom nodes compile C++/CUDA)"
+        description: "CUDA image flavor ('base' is smallest/fastest cold start; 'devel' adds nvcc for C++/CUDA custom nodes)"
         required: false
-        default: "runtime"
+        default: "base"
         type: choice
         options:
+          - base
           - runtime
           - devel
       tag:
@@ -88,7 +89,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             COMFYUI_REF=${{ inputs.comfyui_ref || 'master' }}
-            CUDA_FLAVOR=${{ inputs.cuda_flavor || 'runtime' }}
+            CUDA_FLAVOR=${{ inputs.cuda_flavor || 'base' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

@@ -1307,9 +1307,12 @@ async def handler(job: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
 if __name__ == "__main__":
     import runpod
 
-    if _process_manager is not None:
-        asyncio.run(_process_manager.start())
-
+    # Note: Do NOT spawn ComfyUI via a temporary `asyncio.run(...)` before
+    # `runpod.serverless.start()`. Closing that throwaway event loop cancels the
+    # stdout reader task and breaks ComfyUI's pipe, and any startup failure would
+    # crash-loop the container before RunPod captures logs. Instead, `handler()`
+    # lazily ensures `_process_manager.start()` on RunPod's active event loop
+    # and reuses the running ComfyUI process across all subsequent jobs.
     runpod.serverless.start(
         {
             "handler": handler,
