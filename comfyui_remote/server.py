@@ -310,6 +310,7 @@ class ComfyRemoteServer:
             storage=self.storage,
             runpod_client=self.runpod,
             metadata=self.metadata,
+            control_client=self.control,
         )
         self.setup_manager = SetupManager(
             get_config=lambda: self.config,
@@ -408,6 +409,7 @@ class ComfyRemoteServer:
             storage=self.storage,
             runpod_client=self.runpod,
             metadata=self.metadata,
+            control_client=self.control,
         )
 
     # --- WSBroadcaster implementation ---

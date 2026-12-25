@@ -361,9 +361,12 @@ async def test_e2e_server_model_download_bridge_progress_pause_resume_cancel_and
     job2_id = r2["id"]
     await asyncio.sleep(0.15)
 
-    # Active download appears in listModelDownloads()
+    # Active download appears in listModelDownloads() and /api/remote/models/status
     held = await (await client.get("/api/remote/models/downloads")).json()
     assert any(item["id"] == job2_id for item in held)
+    dl_status = await (await client.get("/api/remote/models/status")).json()
+    assert dl_status["active_count"] >= 1
+    assert dl_status["phase"] in ("queued", "downloading", "initializing", "running")
 
     # Pause cancels RunPod job & marks paused
     p_res = await (await client.post(f"/api/remote/models/downloads/{job2_id}/pause")).json()

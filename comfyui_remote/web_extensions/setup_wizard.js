@@ -467,6 +467,75 @@ function injectStyles() {
       padding: 0;
     }
     .cr-eta-box li { margin-bottom: 2px; }
+
+    #comfyui-remote-dl-hud {
+      position: fixed;
+      right: 16px;
+      bottom: 58px;
+      z-index: 9989;
+      width: 360px;
+      max-width: calc(100vw - 32px);
+      background: rgba(24, 26, 32, 0.96);
+      color: #f1f5f9;
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+      backdrop-filter: blur(10px);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px;
+      overflow: hidden;
+    }
+    .cr-dl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      font-weight: 600;
+    }
+    .cr-dl-head-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .cr-dl-body {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+    .cr-dl-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+    .cr-dl-item-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      align-items: center;
+    }
+    .cr-dl-name {
+      font-weight: 500;
+      color: #f8fafc;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cr-dl-meta {
+      font-size: 11px;
+      color: #94a3b8;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -1405,10 +1474,220 @@ class RemoteSetupUI {
   }
 }
 
+class RemoteDownloadHUD {
+  constructor() {
+    this.el = null;
+    this.collapsed = false;
+    this.summary = null;
+    this._pollTimer = null;
+    this._hideTimer = null;
+  }
+
+  init() {
+    const bridge = window.__comfyDesktop2;
+    if (bridge && typeof bridge.onDownloadProgress === "function") {
+      bridge.onDownloadProgress((evt) => {
+        if (!evt) return;
+        if (["pending", "downloading", "paused"].includes(evt.status)) {
+          this.clearHideTimer();
+          this.ensurePolling();
+        }
+        this.pollOnce();
+      });
+    }
+    // Check on startup in case downloads are already in flight across page refresh
+    this.pollOnce();
+  }
+
+  formatBytes(bytes) {
+    if (bytes == null || !Number.isFinite(bytes)) return "";
+    if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+    if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${bytes} B`;
+  }
+
+  formatDuration(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return m > 0 ? `${m}m ${r.toString().padStart(2, "0")}s` : `${r}s`;
+  }
+
+  clearHideTimer() {
+    if (this._hideTimer) {
+      window.clearTimeout(this._hideTimer);
+      this._hideTimer = null;
+    }
+  }
+
+  ensurePolling() {
+    if (this._pollTimer) return;
+    this._pollTimer = window.setInterval(() => this.pollOnce(), 2500);
+  }
+
+  stopPolling() {
+    if (this._pollTimer) {
+      window.clearInterval(this._pollTimer);
+      this._pollTimer = null;
+    }
+  }
+
+  async pollOnce() {
+    try {
+      const data = await apiJson("/api/remote/models/status");
+      this.summary = data;
+      const hasHeld = (data.active_count || 0) + (data.paused_count || 0) > 0;
+      if (hasHeld) {
+        this.clearHideTimer();
+        this.ensurePolling();
+        this.render();
+      } else {
+        this.stopPolling();
+        if (this.el) {
+          // Show brief completion summary then auto-hide
+          if ((data.completed_count || 0) > 0 || (data.error_count || 0) > 0) {
+            this.render();
+            if (!this._hideTimer) {
+              this._hideTimer = window.setTimeout(() => this.remove(), 5000);
+            }
+          } else {
+            this.remove();
+          }
+        }
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }
+
+  remove() {
+    this.clearHideTimer();
+    if (this.el) {
+      this.el.remove();
+      this.el = null;
+    }
+  }
+
+  render() {
+    const d = this.summary;
+    if (!d) return;
+    if (!this.el) {
+      this.el = document.createElement("div");
+      this.el.id = "comfyui-remote-dl-hud";
+      document.body.appendChild(this.el);
+    }
+
+    const active = (d.active_count || 0) + (d.paused_count || 0);
+    const title =
+      active > 0
+        ? `RunPod Model Downloads (${active} active)`
+        : d.error_count > 0
+          ? `Model Downloads (${d.error_count} failed)`
+          : `All ${d.completed_count} model(s) ready on volume`;
+
+    const workers = d.workers || null;
+    let pillsHtml = "";
+    if (workers && d.active_count > 0) {
+      const pills = [];
+      if (workers.initializing > 0) pills.push(`<span class="cr-wpill cr-wpill-active">Cold-starting: ${workers.initializing}</span>`);
+      if (workers.running > 0) pills.push(`<span class="cr-wpill cr-wpill-ok">Running: ${workers.running}</span>`);
+      if (workers.idle > 0) pills.push(`<span class="cr-wpill cr-wpill-ok">Ready: ${workers.idle}</span>`);
+      if (workers.throttled > 0) pills.push(`<span class="cr-wpill cr-wpill-warn">Throttled: ${workers.throttled}</span>`);
+      if (workers.unhealthy > 0) pills.push(`<span class="cr-wpill cr-wpill-err">Unhealthy: ${workers.unhealthy}</span>`);
+      if (d.pending_count > 0) pills.push(`<span class="cr-wpill">Queued: ${d.pending_count}</span>`);
+      if (pills.length) pillsHtml = `<div class="cr-worker-pills">${pills.join("")}</div>`;
+    }
+
+    const items = (d.downloads || []).filter((x) =>
+      ["pending", "downloading", "paused", "error"].includes(x.status)
+    );
+    const visibleItems = items.slice(0, 6);
+    const itemsHtml = visibleItems
+      .map((item) => {
+        const pct = item.progress != null ? Math.round(item.progress * 100) : null;
+        let meta = item.status === "pending" ? "Queued" : item.status;
+        if (item.status === "downloading") {
+          const rec = this.formatBytes(item.receivedBytes);
+          const tot = item.totalBytes ? ` / ${this.formatBytes(item.totalBytes)}` : "";
+          const spd = item.speedBytesPerSec ? ` · ${this.formatBytes(item.speedBytesPerSec)}/s` : "";
+          const eta = item.etaSeconds != null ? ` · ~${this.formatDuration(item.etaSeconds)}` : "";
+          meta = `${rec}${tot}${spd}${eta}`;
+        } else if (item.status === "error") {
+          meta = "Failed";
+        }
+        const barWidth = item.status === "downloading" ? Math.max(4, pct ?? 15) : item.status === "pending" ? 18 : 0;
+        const barHtml =
+          barWidth > 0
+            ? `<div class="cr-progress-track" style="height:4px;"><div class="cr-progress-fill" style="width:${barWidth}%"></div></div>`
+            : "";
+        const errHtml =
+          item.status === "error" && item.error
+            ? `<div class="cr-hint" style="color:#fca5a5;">${item.error}</div>`
+            : "";
+        return `
+          <div class="cr-dl-item">
+            <div class="cr-dl-item-top">
+              <span class="cr-dl-name" title="${item.directory}/${item.filename}">${item.filename}</span>
+              <span class="cr-dl-meta">${meta}</span>
+            </div>
+            ${barHtml}
+            ${errHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    const extraCount = items.length - visibleItems.length;
+    const moreHtml = extraCount > 0 ? `<div class="cr-hint">+ ${extraCount} more queued…</div>` : "";
+    const warnHtml = d.warning ? `<div class="cr-alert cr-alert-warn" style="padding:7px 9px;">${d.warning}</div>` : "";
+
+    const bodyHtml = this.collapsed
+      ? ""
+      : `
+      <div class="cr-dl-body">
+        ${
+          d.phase_message
+            ? `<div>
+                 <div style="font-weight:500; color:#e0f2fe;">${d.phase_message}</div>
+                 ${d.phase_detail ? `<div class="cr-hint" style="margin-top:2px;">${d.phase_detail}</div>` : ""}
+               </div>`
+            : ""
+        }
+        ${pillsHtml}
+        ${warnHtml}
+        ${itemsHtml}
+        ${moreHtml}
+      </div>
+    `;
+
+    this.el.innerHTML = `
+      <div class="cr-dl-head">
+        <div class="cr-dl-head-left">
+          ${active > 0 ? `<span class="cr-spinner cr-spinner-sm" style="margin-right:0;"></span>` : `<span class="cr-dot cr-dot-ok"></span>`}
+          <span>${title}</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px;">
+          ${active > 0 ? `<span class="cr-elapsed">${this.formatDuration(d.elapsed_seconds)}</span>` : ""}
+          <button type="button" class="cr-close" id="cr-dl-toggle" style="font-size:14px; padding:1px 6px;" title="${this.collapsed ? "Expand" : "Minimize"}">${this.collapsed ? "▲" : "▼"}</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    `;
+
+    this.el.querySelector("#cr-dl-toggle")?.addEventListener("click", () => {
+      this.collapsed = !this.collapsed;
+      this.render();
+    });
+  }
+}
+
 app.registerExtension({
   name: "comfyui_remote.setup",
   async setup() {
     const ui = new RemoteSetupUI();
     await ui.init();
+    const dlHud = new RemoteDownloadHUD();
+    dlHud.init();
   },
 });

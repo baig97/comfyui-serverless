@@ -33,6 +33,7 @@ from aiohttp import web
 from comfyui_remote.config import RemoteConfig, map_legacy_folder
 from comfyui_remote.metadata_sync import MetadataSyncService
 from comfyui_remote.runpod_client import RunPodClient, RunPodError
+from comfyui_remote.runpod_control import RunPodControlClient
 from comfyui_remote.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -103,11 +104,35 @@ class ModelDownloadJob:
     received_bytes: int = 0
     total_bytes: int | None = None
     progress: float | None = None
+    speed_bps: float | None = None
+    eta_seconds: float | None = None
     error: str | None = None
     runpod_job_id: str | None = None
     created_at: float = field(default_factory=time.time)
+    started_monotonic: float = field(default_factory=time.monotonic)
+    transfer_started_monotonic: float | None = None
+    transfer_start_bytes: int = 0
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     control_intent: str | None = None  # "pause" | "cancel" | None
+
+    def update_transfer_metrics(self, received: int, total: int | None) -> None:
+        now = time.monotonic()
+        if self.transfer_started_monotonic is None:
+            self.transfer_started_monotonic = now
+            self.transfer_start_bytes = received
+        elapsed = now - self.transfer_started_monotonic
+        delta_bytes = max(0, received - self.transfer_start_bytes)
+        if elapsed >= 0.4 and delta_bytes > 0:
+            self.speed_bps = round(delta_bytes / elapsed, 1)
+            if total and total > received and self.speed_bps > 0:
+                self.eta_seconds = round((total - received) / self.speed_bps, 1)
+            else:
+                self.eta_seconds = 0.0
+        self.received_bytes = received
+        if total is not None:
+            self.total_bytes = total
+        if self.total_bytes and self.total_bytes > 0:
+            self.progress = min(1.0, received / self.total_bytes)
 
     def to_progress_event(self) -> dict[str, Any]:
         """Serialize into the exact payload expected by ComfyUI's `onDownloadProgress`."""
@@ -121,6 +146,9 @@ class ModelDownloadJob:
             "receivedBytes": self.received_bytes,
             "totalBytes": self.total_bytes,
             "progress": self.progress,
+            "speedBytesPerSec": self.speed_bps,
+            "etaSeconds": self.eta_seconds,
+            "elapsedSeconds": round(max(0.0, time.monotonic() - self.started_monotonic), 1),
             "error": self.error,
         }
 
@@ -134,11 +162,13 @@ class RemoteModelDownloader:
         storage: StorageBackend,
         runpod_client: RunPodClient,
         metadata: MetadataSyncService,
+        control_client: RunPodControlClient | None = None,
     ) -> None:
         self.config = config
         self.storage = storage
         self.runpod = runpod_client
         self.metadata = metadata
+        self.control = control_client
         self._jobs: dict[str, ModelDownloadJob] = {}
         self._key_to_job_id: dict[tuple[str, str], str] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -150,11 +180,14 @@ class RemoteModelDownloader:
         storage: StorageBackend,
         runpod_client: RunPodClient,
         metadata: MetadataSyncService,
+        control_client: RunPodControlClient | None = None,
     ) -> None:
         self.config = config
         self.storage = storage
         self.runpod = runpod_client
         self.metadata = metadata
+        if control_client is not None:
+            self.control = control_client
 
     async def stop(self) -> None:
         tasks = [j.task for j in self._jobs.values() if j.task is not None and not j.task.done()]
@@ -186,6 +219,107 @@ class RemoteModelDownloader:
 
     def list_all_downloads(self) -> list[dict[str, Any]]:
         return [j.to_progress_event() for j in self._jobs.values()]
+
+    async def get_status_summary(self) -> dict[str, Any]:
+        """Return live download progress + RunPod worker cold-start state for the UI HUD."""
+        all_jobs = list(self._jobs.values())
+        active = [j for j in all_jobs if j.status in ("pending", "downloading")]
+        paused = [j for j in all_jobs if j.status == "paused"]
+        downloading = [j for j in all_jobs if j.status == "downloading"]
+        pending = [j for j in all_jobs if j.status == "pending"]
+        completed = [j for j in all_jobs if j.status == "completed"]
+        errored = [j for j in all_jobs if j.status == "error"]
+
+        elapsed = 0.0
+        if active:
+            earliest = min(j.started_monotonic for j in active)
+            elapsed = round(max(0.0, time.monotonic() - earliest), 1)
+
+        workers_summary: dict[str, int] | None = None
+        gpu_types: list[str] = []
+        warning: str | None = None
+        phase = "idle"
+        phase_message = ""
+        phase_detail = ""
+
+        if active or paused:
+            if downloading:
+                phase = "downloading"
+                phase_message = f"Downloading {len(downloading)} model(s) directly onto RunPod volume"
+                if pending:
+                    phase_detail = f"{len(pending)} more queued in line."
+            elif pending:
+                phase = "queued"
+                phase_message = f"Queued {len(pending)} model download(s) on RunPod Serverless…"
+                phase_detail = "Waking a Serverless GPU worker — downloads stream directly at datacenter speed."
+            else:
+                phase = "paused"
+                phase_message = f"{len(paused)} model download(s) paused"
+                phase_detail = "Partial files are preserved on your RunPod volume for resume."
+
+            if (
+                pending
+                and not downloading
+                and self.control is not None
+                and self.config.runpod.api_key
+                and self.config.runpod.endpoint_id
+            ):
+                try:
+                    winfo = await self.control.list_workers(self.config.runpod.endpoint_id)
+                    workers_summary = winfo.get("summary") or {}
+                    wlist = winfo.get("workers") or []
+                    gpu_types = sorted({w["gpu_type"] for w in wlist if w.get("gpu_type")})
+                    gpu_txt = f" on {', '.join(gpu_types)}" if gpu_types else ""
+                    if workers_summary.get("running", 0) > 0:
+                        phase = "running"
+                        phase_message = f"RunPod worker active{gpu_txt} — starting model transfer…"
+                        phase_detail = "Connected to remote host; byte progress will appear momentarily."
+                    elif workers_summary.get("initializing", 0) > 0:
+                        phase = "initializing"
+                        phase_message = (
+                            f"Cold-starting RunPod worker{gpu_txt} (loading container image)…"
+                        )
+                        phase_detail = (
+                            "First boot of a new endpoint takes ~1–3 min to load the image; "
+                            "once warm, models download at ~200–800 MB/s."
+                        )
+                    elif workers_summary.get("idle", 0) > 0:
+                        phase = "queued"
+                        phase_message = f"RunPod worker ready{gpu_txt} — dispatching download…"
+                        phase_detail = "Container is ready and picking up the next queued model."
+                    elif workers_summary.get("throttled", 0) > 0:
+                        phase = "throttled"
+                        dc = self.config.volume.region.upper() if self.config.volume.region else "your datacenter"
+                        phase_message = f"Waiting for GPU capacity in {dc} (worker throttled)…"
+                        phase_detail = "RunPod will start downloading as soon as a GPU slot opens."
+                    if (
+                        workers_summary.get("unhealthy", 0) > 0
+                        and workers_summary.get("running", 0) == 0
+                        and workers_summary.get("idle", 0) == 0
+                    ):
+                        warning = (
+                            f"{workers_summary['unhealthy']} worker(s) became UNHEALTHY while starting. "
+                            "Check your RunPod endpoint logs."
+                        )
+                except Exception as exc:
+                    logger.debug("Model status worker poll skipped: %s", exc)
+
+        return {
+            "active_count": len(active),
+            "downloading_count": len(downloading),
+            "pending_count": len(pending),
+            "paused_count": len(paused),
+            "completed_count": len(completed),
+            "error_count": len(errored),
+            "elapsed_seconds": elapsed,
+            "phase": phase,
+            "phase_message": phase_message,
+            "phase_detail": phase_detail,
+            "warning": warning,
+            "workers": workers_summary,
+            "gpu_types": gpu_types,
+            "downloads": [j.to_progress_event() for j in all_jobs],
+        }
 
     def _find_job(self, ref: str) -> ModelDownloadJob | None:
         if ref in self._jobs:
@@ -407,11 +541,18 @@ class RemoteModelDownloader:
                     continue
                 kind = payload.get("kind")
                 if kind == "download_progress":
-                    if payload.get("received_bytes") is not None:
-                        job.received_bytes = int(payload["received_bytes"])
-                    if payload.get("total_bytes") is not None:
-                        job.total_bytes = int(payload["total_bytes"])
-                    if payload.get("progress") is not None:
+                    rec = (
+                        int(payload["received_bytes"])
+                        if payload.get("received_bytes") is not None
+                        else job.received_bytes
+                    )
+                    tot = (
+                        int(payload["total_bytes"])
+                        if payload.get("total_bytes") is not None
+                        else job.total_bytes
+                    )
+                    job.update_transfer_metrics(rec, tot)
+                    if payload.get("progress") is not None and job.progress is None:
                         job.progress = float(payload["progress"])
                     job.status = "downloading"
                     self._emit(job)
@@ -593,6 +734,10 @@ class RemoteModelDownloader:
             include_all = request.rel_url.query.get("all") in ("1", "true", "yes")
             items = self.list_all_downloads() if include_all else self.list_held_downloads()
             return web.json_response(items)
+
+        @routes.get("/remote/models/status")
+        async def model_download_status(request: web.Request) -> web.Response:
+            return web.json_response(await self.get_status_summary())
 
         @routes.post("/remote/models/downloads/{job_ref:.+}/pause")
         async def pause_model_download(request: web.Request) -> web.Response:
