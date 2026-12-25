@@ -324,6 +324,149 @@ function injectStyles() {
       user-select: none;
       margin-top: 4px;
     }
+    @keyframes cr-spin {
+      to { transform: rotate(360deg); }
+    }
+    @keyframes cr-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+    .cr-spinner {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 2.5px solid rgba(148, 163, 184, 0.28);
+      border-top-color: #60a5fa;
+      animation: cr-spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .cr-spinner-sm {
+      width: 12px;
+      height: 12px;
+      border-width: 2px;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+    .cr-loading-card {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 18px 16px;
+      border-radius: 10px;
+      background: rgba(59, 130, 246, 0.08);
+      border: 1px solid rgba(96, 165, 250, 0.25);
+      color: #e2e8f0;
+      font-size: 13px;
+    }
+    .cr-loading-sub {
+      font-size: 11.5px;
+      color: #94a3b8;
+      margin-top: 3px;
+    }
+    .cr-busy-banner {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(96, 165, 250, 0.4);
+      color: #e0f2fe;
+      font-size: 12.5px;
+    }
+    .cr-progress-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px;
+      border-radius: 10px;
+      background: #111318;
+      border: 1px solid rgba(96, 165, 250, 0.35);
+    }
+    .cr-progress-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      color: #f8fafc;
+    }
+    .cr-progress-title {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+    .cr-elapsed {
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      color: #94a3b8;
+      white-space: nowrap;
+    }
+    .cr-progress-track {
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden;
+    }
+    .cr-progress-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #2563eb, #60a5fa, #38bdf8, #2563eb);
+      background-size: 200% 100%;
+      animation: cr-shimmer 2.2s linear infinite;
+      transition: width 0.45s ease;
+    }
+    .cr-worker-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .cr-wpill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #cbd5e1;
+    }
+    .cr-wpill-active {
+      background: rgba(59, 130, 246, 0.16);
+      border-color: rgba(96, 165, 250, 0.4);
+      color: #bfdbfe;
+    }
+    .cr-wpill-ok {
+      background: rgba(34, 197, 94, 0.15);
+      border-color: rgba(34, 197, 94, 0.4);
+      color: #86efac;
+    }
+    .cr-wpill-warn {
+      background: rgba(245, 158, 11, 0.15);
+      border-color: rgba(245, 158, 11, 0.4);
+      color: #fde68a;
+    }
+    .cr-wpill-err {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+    .cr-eta-box {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+      color: #cbd5e1;
+      line-height: 1.5;
+    }
+    .cr-eta-box strong { color: #f8fafc; }
+    .cr-eta-box ul {
+      margin: 5px 0 0 16px;
+      padding: 0;
+    }
+    .cr-eta-box li { margin-bottom: 2px; }
   `;
   document.head.appendChild(style);
 }
@@ -355,10 +498,25 @@ class RemoteSetupUI {
     this.volumeOptions = null;
     this.endpointOptions = null;
     this.errorMsg = "";
+    this.infoMsg = "";
     this.busy = false;
+    this.busyMessage = "";
+    this.loadingOptions = false;
+    this.loadingMessage = "";
     this.volumeTab = "create";
     this.endpointTab = "create";
     this.selectedPools = new Set();
+    this.introspectProgress = null;
+    this._introspectStartMs = 0;
+    this._introspectPollTimer = null;
+    this._introspectTickTimer = null;
+  }
+
+  formatElapsed(seconds) {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return `${mins}:${secs.toString().padStart(2, "0")}`;
   }
 
   async init() {
@@ -414,8 +572,15 @@ class RemoteSetupUI {
 
   async openModal(stepOverride = null) {
     this.errorMsg = "";
+    this.infoMsg = "";
+    this.modalOpen = true;
     if (!this.status) {
+      this.loadingOptions = true;
+      this.loadingMessage = "Checking RunPod configuration & backend readiness…";
+      this.renderModal();
       await this.refreshStatus({ autoOpenIfIncomplete: false });
+      this.loadingOptions = false;
+      this.loadingMessage = "";
     }
     if (stepOverride) {
       this.activeStep = stepOverride;
@@ -424,16 +589,34 @@ class RemoteSetupUI {
     } else {
       this.activeStep = this.status?.current_step || "runpod_api_key";
     }
-    this.modalOpen = true;
-    await this.ensureStepOptions(this.activeStep);
+    await this.loadStepOptionsWithSpinner(this.activeStep);
     this.renderModal();
   }
 
   closeModal() {
+    this.stopIntrospectPolling();
     this.modalOpen = false;
     if (this.backdropEl) {
       this.backdropEl.remove();
       this.backdropEl = null;
+    }
+  }
+
+  async loadStepOptionsWithSpinner(stepId) {
+    if (stepId !== "network_volume" && stepId !== "serverless_endpoint") {
+      return;
+    }
+    this.loadingOptions = true;
+    this.loadingMessage =
+      stepId === "network_volume"
+        ? "Loading live RunPod datacenters & existing Network Volumes…"
+        : "Loading compatible Serverless GPU pools & live stock from RunPod…";
+    this.renderModal();
+    try {
+      await this.ensureStepOptions(stepId);
+    } finally {
+      this.loadingOptions = false;
+      this.loadingMessage = "";
     }
   }
 
@@ -495,7 +678,8 @@ class RemoteSetupUI {
         const isActive = this.activeStep === s.id;
         const icon = s.status === "ok" ? "✓" : s.status === "error" ? "!" : s.level;
         const cls = ["cr-step-chip", s.status, isActive ? "active" : ""].filter(Boolean).join(" ");
-        return `<button type="button" class="${cls}" data-step="${s.id}" ${s.status === "blocked" ? "disabled" : ""}><span>${icon}</span><span>${s.title}</span></button>`;
+        const disabled = s.status === "blocked" || this.busy || this.loadingOptions;
+        return `<button type="button" class="${cls}" data-step="${s.id}" ${disabled ? "disabled" : ""}><span>${icon}</span><span>${s.title}</span></button>`;
       })
       .join("");
 
@@ -518,15 +702,31 @@ class RemoteSetupUI {
     this.backdropEl.querySelectorAll(".cr-step-chip").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.getAttribute("data-step");
-        if (!id || btn.disabled) return;
+        if (!id || btn.disabled || this.busy || this.loadingOptions) return;
+        this.errorMsg = "";
+        this.infoMsg = "";
         this.activeStep = id;
-        await this.ensureStepOptions(id);
+        await this.loadStepOptionsWithSpinner(id);
         this.renderModal();
       });
     });
 
     const body = this.backdropEl.querySelector("#cr-body");
     const footer = this.backdropEl.querySelector("#cr-footer");
+    if (this.loadingOptions) {
+      body.innerHTML = `
+        <div class="cr-loading-card">
+          <div class="cr-spinner"></div>
+          <div>
+            <div>${this.loadingMessage || "Loading RunPod options…"}</div>
+            <div class="cr-loading-sub">Querying live RunPod API v2 catalog & account state…</div>
+          </div>
+        </div>
+      `;
+      footer.innerHTML = `<span class="cr-hint">Please wait…</span><span></span>`;
+      return;
+    }
+
     if (this.activeStep === "__overview__") {
       this.renderOverview(body, footer);
     } else if (this.activeStep === "runpod_api_key") {
@@ -543,6 +743,18 @@ class RemoteSetupUI {
   }
 
   renderErrorBanner(container) {
+    if (this.busy && this.busyMessage && this.activeStep !== "metadata_sync") {
+      const busyDiv = document.createElement("div");
+      busyDiv.className = "cr-busy-banner";
+      busyDiv.innerHTML = `<span class="cr-spinner"></span><span>${this.busyMessage}</span>`;
+      container.prepend(busyDiv);
+    }
+    if (this.infoMsg) {
+      const infoDiv = document.createElement("div");
+      infoDiv.className = "cr-alert cr-alert-ok";
+      infoDiv.textContent = this.infoMsg;
+      container.prepend(infoDiv);
+    }
     if (!this.errorMsg) return;
     const div = document.createElement("div");
     div.className = "cr-alert cr-alert-err";
@@ -571,13 +783,20 @@ class RemoteSetupUI {
       <button type="button" class="cr-btn cr-btn-primary" id="cr-btn-done">Close</button>
     `;
     footer.querySelector("#cr-btn-done").addEventListener("click", () => this.closeModal());
-    footer.querySelector("#cr-btn-recheck").addEventListener("click", async () => {
-      await this.refreshStatus({ autoOpenIfIncomplete: false });
-      this.renderModal();
+    footer.querySelector("#cr-btn-recheck").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      e.target.innerHTML = `<span class="cr-spinner cr-spinner-sm"></span>Checking…`;
+      try {
+        await this.refreshStatus({ autoOpenIfIncomplete: false });
+        this.renderModal();
+      } catch (err) {
+        this.errorMsg = err.message;
+        this.renderModal();
+      }
     });
     footer.querySelector("#cr-btn-sync").addEventListener("click", async (e) => {
       e.target.disabled = true;
-      e.target.textContent = "Syncing…";
+      e.target.innerHTML = `<span class="cr-spinner cr-spinner-sm"></span>Syncing…`;
       try {
         await apiJson("/api/remote/sync", { method: "POST" });
         await this.refreshStatus({ autoOpenIfIncomplete: false });
@@ -606,12 +825,12 @@ class RemoteSetupUI {
     footer.innerHTML = `
       <span class="cr-hint">Saved to ${cfg.env_file || ".env"}</span>
       <button type="button" class="cr-btn cr-btn-primary" id="cr-save-key" ${this.busy ? "disabled" : ""}>
-        ${this.busy ? "Verifying…" : "Verify & Continue"}
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Verifying…` : "Verify & Continue"}
       </button>
     `;
     footer.querySelector("#cr-save-key").addEventListener("click", async () => {
       const val = body.querySelector("#cr-api-key").value.trim();
-      await this.submitStep("/api/remote/setup/step/api_key", { api_key: val });
+      await this.submitStep("/api/remote/setup/step/api_key", { api_key: val }, "Verifying RunPod API key & checking account access…");
     });
   }
 
@@ -713,23 +932,31 @@ class RemoteSetupUI {
     footer.innerHTML = `
       <span class="cr-hint">Options populated live from RunPod Catalog API</span>
       <button type="button" class="cr-btn cr-btn-primary" id="cr-save-vol" ${this.busy ? "disabled" : ""}>
-        ${this.busy ? "Working…" : this.volumeTab === "create" ? "Create Volume & Continue" : "Attach Volume & Continue"}
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Working…` : this.volumeTab === "create" ? "Create Volume & Continue" : "Attach Volume & Continue"}
       </button>
     `;
     footer.querySelector("#cr-save-vol").addEventListener("click", async () => {
       if (this.volumeTab === "create") {
-        await this.submitStep("/api/remote/setup/step/volume", {
-          action: "create",
-          name: body.querySelector("#cr-vol-name").value.trim(),
-          size: Number(body.querySelector("#cr-vol-size").value),
-          data_center: body.querySelector("#cr-vol-dc").value,
-          type: body.querySelector("#cr-vol-type").value,
-        });
+        await this.submitStep(
+          "/api/remote/setup/step/volume",
+          {
+            action: "create",
+            name: body.querySelector("#cr-vol-name").value.trim(),
+            size: Number(body.querySelector("#cr-vol-size").value),
+            data_center: body.querySelector("#cr-vol-dc").value,
+            type: body.querySelector("#cr-vol-type").value,
+          },
+          "Provisioning persistent Network Volume on RunPod…"
+        );
       } else {
-        await this.submitStep("/api/remote/setup/step/volume", {
-          action: "select",
-          volume_id: body.querySelector("#cr-vol-select").value,
-        });
+        await this.submitStep(
+          "/api/remote/setup/step/volume",
+          {
+            action: "select",
+            volume_id: body.querySelector("#cr-vol-select").value,
+          },
+          "Attaching selected Network Volume…"
+        );
       }
     });
   }
@@ -755,14 +982,18 @@ class RemoteSetupUI {
     footer.innerHTML = `
       <span class="cr-hint">Verified live via S3 list_objects_v2</span>
       <button type="button" class="cr-btn cr-btn-primary" id="cr-save-s3" ${this.busy ? "disabled" : ""}>
-        ${this.busy ? "Testing S3…" : "Verify S3 & Continue"}
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Testing S3…` : "Verify S3 & Continue"}
       </button>
     `;
     footer.querySelector("#cr-save-s3").addEventListener("click", async () => {
-      await this.submitStep("/api/remote/setup/step/s3_keys", {
-        access_key: body.querySelector("#cr-s3-access").value.trim(),
-        secret_key: body.querySelector("#cr-s3-secret").value.trim(),
-      });
+      await this.submitStep(
+        "/api/remote/setup/step/s3_keys",
+        {
+          access_key: body.querySelector("#cr-s3-access").value.trim(),
+          secret_key: body.querySelector("#cr-s3-secret").value.trim(),
+        },
+        "Testing RunPod S3 credentials against your Network Volume…"
+      );
     });
   }
 
@@ -932,83 +1163,242 @@ class RemoteSetupUI {
     footer.innerHTML = `
       <span class="cr-hint">Mounts volume ${opts.volume_id || "—"} (${volDc || "—"})</span>
       <button type="button" class="cr-btn cr-btn-primary" id="cr-save-ep" ${this.busy ? "disabled" : ""}>
-        ${this.busy ? "Provisioning…" : this.endpointTab === "create" ? "Create Endpoint & Continue" : "Save Endpoint & Continue"}
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Provisioning…` : this.endpointTab === "create" ? "Create Endpoint & Continue" : "Save Endpoint & Continue"}
       </button>
     `;
     footer.querySelector("#cr-save-ep").addEventListener("click", async () => {
       if (this.endpointTab === "create") {
-        await this.submitStep("/api/remote/setup/step/endpoint", {
-          action: "create",
-          name: body.querySelector("#cr-ep-name").value.trim(),
-          image: body.querySelector("#cr-ep-image").value.trim(),
-          gpu_pools: Array.from(this.selectedPools),
-          min_workers: 0,
-          max_workers: Number(body.querySelector("#cr-ep-maxw").value),
-          idle_timeout: Number(body.querySelector("#cr-ep-idle").value),
-        });
+        await this.submitStep(
+          "/api/remote/setup/step/endpoint",
+          {
+            action: "create",
+            name: body.querySelector("#cr-ep-name").value.trim(),
+            image: body.querySelector("#cr-ep-image").value.trim(),
+            gpu_pools: Array.from(this.selectedPools),
+            min_workers: 0,
+            max_workers: Number(body.querySelector("#cr-ep-maxw").value),
+            idle_timeout: Number(body.querySelector("#cr-ep-idle").value),
+          },
+          "Provisioning RunPod Serverless GPU endpoint (with FlashBoot enabled)…"
+        );
       } else {
         const manual = body.querySelector("#cr-ep-manual").value.trim();
         const selected = body.querySelector("#cr-ep-select").value;
-        await this.submitStep("/api/remote/setup/step/endpoint", {
-          action: "select",
-          endpoint_id: manual || selected,
-        });
+        await this.submitStep(
+          "/api/remote/setup/step/endpoint",
+          {
+            action: "select",
+            endpoint_id: manual || selected,
+          },
+          "Verifying & attaching Serverless endpoint…"
+        );
       }
     });
+  }
+
+  buildProgressHtml() {
+    const p = this.introspectProgress || {};
+    const pct = Math.max(5, Math.min(100, Number(p.percent || 10)));
+    const elapsedSec = this._introspectStartMs
+      ? (Date.now() - this._introspectStartMs) / 1000
+      : Number(p.elapsed_seconds || 0);
+    const workers = p.workers || null;
+    let pillsHtml = "";
+    if (workers) {
+      const pills = [];
+      if (workers.initializing > 0) pills.push(`<span class="cr-wpill cr-wpill-active">Pulling Image / Initializing: ${workers.initializing}</span>`);
+      if (workers.running > 0) pills.push(`<span class="cr-wpill cr-wpill-ok">Running: ${workers.running}</span>`);
+      if (workers.idle > 0) pills.push(`<span class="cr-wpill cr-wpill-ok">Ready / Idle: ${workers.idle}</span>`);
+      if (workers.throttled > 0) pills.push(`<span class="cr-wpill cr-wpill-warn">Waiting for GPU (Throttled): ${workers.throttled}</span>`);
+      if (workers.unhealthy > 0) pills.push(`<span class="cr-wpill cr-wpill-err">Unhealthy: ${workers.unhealthy}</span>`);
+      if (p.job_status) pills.push(`<span class="cr-wpill">Job: ${p.job_status}</span>`);
+      if (pills.length) {
+        pillsHtml = `<div class="cr-worker-pills">${pills.join("")}</div>`;
+      }
+    } else if (p.job_status) {
+      pillsHtml = `<div class="cr-worker-pills"><span class="cr-wpill">Job: ${p.job_status}</span></div>`;
+    }
+
+    const warnHtml = p.warning
+      ? `<div class="cr-alert cr-alert-warn" style="margin-top:2px;">${p.warning}</div>`
+      : "";
+
+    return `
+      <div class="cr-progress-card" id="cr-introspect-progress-card">
+        <div class="cr-progress-top">
+          <div class="cr-progress-title">
+            <span class="cr-spinner"></span>
+            <span id="cr-prog-msg">${p.message || this.busyMessage || "Bootstrapping RunPod worker…"}</span>
+          </div>
+          <span class="cr-elapsed" id="cr-prog-elapsed">${this.formatElapsed(elapsedSec)} elapsed</span>
+        </div>
+        <div class="cr-progress-track">
+          <div class="cr-progress-fill" id="cr-prog-fill" style="width:${pct}%"></div>
+        </div>
+        ${p.detail ? `<div class="cr-hint" id="cr-prog-detail">${p.detail}</div>` : ""}
+        ${pillsHtml}
+        ${warnHtml}
+      </div>
+    `;
+  }
+
+  startIntrospectPolling(action) {
+    this.stopIntrospectPolling();
+    this._introspectStartMs = Date.now();
+    this.introspectProgress = {
+      active: true,
+      action,
+      phase: action === "introspect" ? "submitting" : "syncing",
+      percent: action === "introspect" ? 10 : 35,
+      message:
+        action === "introspect"
+          ? "Submitting introspection job to RunPod Serverless…"
+          : "Syncing node metadata & models from Network Volume via S3…",
+      detail:
+        action === "introspect"
+          ? "Polling RunPod worker status every 2 seconds…"
+          : "Zero GPU cost — reading directly from your volume.",
+      warning: null,
+      job_status: action === "introspect" ? "SUBMITTING" : null,
+      workers: null,
+    };
+
+    // Smooth 1-second local elapsed timer
+    this._introspectTickTimer = window.setInterval(() => {
+      const el = this.backdropEl?.querySelector("#cr-prog-elapsed");
+      if (el && this._introspectStartMs) {
+        el.textContent = `${this.formatElapsed((Date.now() - this._introspectStartMs) / 1000)} elapsed`;
+      }
+    }, 1000);
+
+    // Live RunPod worker/job poll every 2 seconds
+    if (action === "introspect") {
+      const pollOnce = async () => {
+        if (!this.busy || this.activeStep !== "metadata_sync") return;
+        try {
+          const data = await apiJson("/api/remote/setup/step/introspect/progress");
+          if (this.busy && this.activeStep === "metadata_sync") {
+            this.introspectProgress = data;
+            const slot = this.backdropEl?.querySelector("#cr-introspect-progress-slot");
+            if (slot) {
+              slot.innerHTML = this.buildProgressHtml();
+            }
+          }
+        } catch {
+          // Ignore transient poll glitches while main POST is in flight
+        }
+      };
+      this._introspectPollTimer = window.setInterval(pollOnce, 2000);
+      window.setTimeout(pollOnce, 800);
+    }
+  }
+
+  stopIntrospectPolling() {
+    if (this._introspectPollTimer) {
+      window.clearInterval(this._introspectPollTimer);
+      this._introspectPollTimer = null;
+    }
+    if (this._introspectTickTimer) {
+      window.clearInterval(this._introspectTickTimer);
+      this._introspectTickTimer = null;
+    }
+    this._introspectStartMs = 0;
   }
 
   renderMetadataStep(body, footer) {
     const step = this.findStep("metadata_sync");
     const volumeHasMeta = Boolean(step?.details?.volume_has_meta);
+    const showProgress = this.busy && this.activeStep === "metadata_sync";
+
     body.innerHTML = `
       <div class="cr-alert cr-alert-info">
         ${step?.message || "Sync node definitions and custom node UI extensions from your RunPod worker."}
       </div>
-      <div class="cr-hint">
-        Introspection briefly wakes 1 Serverless worker to snapshot <code>/object_info</code>, installed custom nodes, and GPU stats onto your Network Volume's <code>_meta/</code> folder. Subsequent startups sync via S3 at $0 GPU cost.
+      <div id="cr-introspect-progress-slot">${showProgress ? this.buildProgressHtml() : ""}</div>
+      <div class="cr-eta-box">
+        <strong>What to expect (typical bootstrap timing):</strong>
+        <ul>
+          <li><strong>First-ever cold start (uncached image):</strong> ~1–2.5 min while RunPod pulls & unpacks the worker image onto a GPU host, then ~10–20s to boot ComfyUI and snapshot <code>/object_info</code>.</li>
+          <li><strong>Subsequent cold starts (cached / FlashBoot):</strong> ~10–30 sec.</li>
+          <li><strong>Future local startups:</strong> ~1–2 sec via S3 at <strong>$0 GPU cost</strong>.</li>
+        </ul>
       </div>
     `;
     this.renderErrorBanner(body);
+
+    const purgeBtnHtml =
+      this.errorMsg && !this.busy
+        ? `<button type="button" class="cr-btn" id="cr-meta-purge" title="Clear stuck queued jobs on RunPod">Purge Queue</button>`
+        : "";
+
     footer.innerHTML = `
-      <button type="button" class="cr-btn" id="cr-meta-sync" ${this.busy ? "disabled" : ""}>
-        Sync from Volume (0 GPU)
-      </button>
+      <div style="display:flex; gap:8px;">
+        <button type="button" class="cr-btn" id="cr-meta-sync" ${this.busy ? "disabled" : ""}>
+          Sync from Volume (0 GPU)
+        </button>
+        ${purgeBtnHtml}
+      </div>
       <button type="button" class="cr-btn cr-btn-primary" id="cr-meta-intro" ${this.busy ? "disabled" : ""}>
-        ${this.busy ? "Syncing…" : volumeHasMeta ? "Re-run Introspection (GPU)" : "Run Initial Introspection (GPU)"}
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Syncing…` : volumeHasMeta ? "Re-run Introspection (GPU)" : "Run Initial Introspection (GPU)"}
       </button>
     `;
     footer.querySelector("#cr-meta-sync").addEventListener("click", async () => {
-      await this.submitStep("/api/remote/setup/step/introspect", { action: "sync" });
+      this.startIntrospectPolling("sync");
+      await this.submitStep("/api/remote/setup/step/introspect", { action: "sync" }, "Syncing from Network Volume via S3…");
     });
     footer.querySelector("#cr-meta-intro").addEventListener("click", async () => {
-      await this.submitStep("/api/remote/setup/step/introspect", { action: "introspect" });
+      this.startIntrospectPolling("introspect");
+      await this.submitStep("/api/remote/setup/step/introspect", { action: "introspect" }, "Running initial RunPod introspection…");
+    });
+    footer.querySelector("#cr-meta-purge")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      e.target.innerHTML = `<span class="cr-spinner cr-spinner-sm"></span>Purging…`;
+      try {
+        await apiJson("/api/remote/setup/step/introspect/purge", { method: "POST" });
+        this.errorMsg = "";
+        this.infoMsg = "RunPod queue purged. You can retry introspection whenever ready.";
+        this.renderModal();
+      } catch (err) {
+        this.errorMsg = err.message;
+        this.renderModal();
+      }
     });
   }
 
-  async submitStep(url, payload) {
+  async submitStep(url, payload, busyMessage = "Working…") {
     this.busy = true;
+    this.busyMessage = busyMessage;
     this.errorMsg = "";
+    this.infoMsg = "";
     this.renderModal();
     try {
       const updated = await apiJson(url, {
         method: "POST",
         body: JSON.stringify(payload),
       });
+      this.stopIntrospectPolling();
+      this.introspectProgress = null;
       this.status = updated;
       this.updatePill();
       if (this.status.ready) {
         this.closeModal();
       } else {
-        this.activeStep = this.status.current_step || this.activeStep;
-        await this.ensureStepOptions(this.activeStep);
+        const nextStep = this.status.current_step || this.activeStep;
+        this.activeStep = nextStep;
+        this.busy = false;
+        this.busyMessage = "";
+        await this.loadStepOptionsWithSpinner(nextStep);
         this.renderModal();
       }
     } catch (err) {
+      this.stopIntrospectPolling();
       this.errorMsg = err.message;
       this.renderModal();
     } finally {
+      this.stopIntrospectPolling();
       this.busy = false;
-      if (this.modalOpen) this.renderModal();
+      this.busyMessage = "";
+      if (this.modalOpen && !this.loadingOptions) this.renderModal();
     }
   }
 }

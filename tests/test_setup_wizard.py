@@ -173,8 +173,12 @@ class FakeRunPodPlatform:
         app.router.add_post("/v2/network-volumes", self.create_volume)
         app.router.add_get("/v2/serverless", self.list_endpoints)
         app.router.add_post("/v2/serverless", self.create_endpoint)
+        app.router.add_get("/v2/serverless/{endpoint_id}/workers", self.endpoint_workers)
         # Inference Serverless API v2 routes
         app.router.add_get("/v2/{endpoint_id}/health", self.endpoint_health)
+        app.router.add_post("/v2/{endpoint_id}/run", self.endpoint_run)
+        app.router.add_get("/v2/{endpoint_id}/status/{job_id}", self.endpoint_status)
+        app.router.add_post("/v2/{endpoint_id}/purge-queue", self.endpoint_purge_queue)
         app.router.add_post("/v2/{endpoint_id}/runsync", self.endpoint_runsync)
         return app
 
@@ -225,17 +229,52 @@ class FakeRunPodPlatform:
         if err:
             return err
         body = await request.json()
+        # Enforce exact RunPod OpenAPI v2 CreateEndpointRequest rules
+        if "scaling" not in body or "executionTimeout" in body or "networkVolumeId" in body:
+            return web.json_response({"detail": "Request validation failed."}, status=422)
+        assert isinstance(body.get("timeout"), int) and body["timeout"] >= 1000
+        assert body.get("flashboot") in (None, "OFF", "FLASHBOOT", "PRIORITY_FLASHBOOT")
+        mounts = body.get("mounts") or {}
         new_ep = {
             "id": f"ep-created-{len(self.endpoints) + 1}",
             "name": body["name"],
             "image": body["image"],
+            "type": body["type"],
+            "scaling": body["scaling"],
             "gpu": body["gpu"],
             "workers": body["workers"],
-            "networkVolumeId": body.get("networkVolumeId", ""),
+            "timeout": body["timeout"],
+            "flashboot": body.get("flashboot", "OFF"),
+            "mounts": mounts,
             "dataCenterIds": body.get("dataCenterIds", []),
         }
         self.endpoints.append(new_ep)
         return web.json_response(new_ep, status=201)
+
+    async def endpoint_workers(self, request: web.Request) -> web.Response:
+        err = self._check_auth(request)
+        if err:
+            return err
+        return web.json_response(
+            {
+                "summary": {
+                    "idle": 0,
+                    "initializing": 1,
+                    "running": 0,
+                    "throttled": 0,
+                    "unhealthy": 0,
+                    "total": 1,
+                },
+                "workers": [
+                    {
+                        "id": "w-1",
+                        "status": "INITIALIZING",
+                        "gpuTypeId": "NVIDIA GeForce RTX 4090",
+                        "dataCenterId": "EU-RO-1",
+                    }
+                ],
+            }
+        )
 
     async def endpoint_health(self, request: web.Request) -> web.Response:
         err = self._check_auth(request)
@@ -246,20 +285,46 @@ class FakeRunPodPlatform:
             return web.json_response({"error": "Endpoint not found"}, status=404)
         return web.json_response({"workers": {"idle": 0, "running": 0}, "jobs": {"inQueue": 0}})
 
+    def _seed_introspect_meta(self) -> dict[str, Any]:
+        meta_dir = self.volume_root / "_meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {"schema_version": 2, "node_count": 1, "installed_pack_count": 0}
+        (meta_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (meta_dir / "object_info.json").write_text(
+            json.dumps({"SaveImage": {"input": {"required": {}}, "output": [], "output_node": True}}),
+            encoding="utf-8",
+        )
+        return manifest
+
+    async def endpoint_run(self, request: web.Request) -> web.Response:
+        err = self._check_auth(request)
+        if err:
+            return err
+        body = await request.json()
+        if (body.get("input") or {}).get("mode") == "introspect":
+            manifest = self._seed_introspect_meta()
+            return web.json_response({"id": "rp-intro-1", "status": "COMPLETED", "output": [manifest]})
+        return web.json_response({"id": "rp-1", "status": "COMPLETED", "output": {}})
+
+    async def endpoint_status(self, request: web.Request) -> web.Response:
+        err = self._check_auth(request)
+        if err:
+            return err
+        return web.json_response({"id": request.match_info["job_id"], "status": "COMPLETED", "output": []})
+
+    async def endpoint_purge_queue(self, request: web.Request) -> web.Response:
+        err = self._check_auth(request)
+        if err:
+            return err
+        return web.json_response({"removed": 1, "status": "completed"})
+
     async def endpoint_runsync(self, request: web.Request) -> web.Response:
         err = self._check_auth(request)
         if err:
             return err
         body = await request.json()
         if (body.get("input") or {}).get("mode") == "introspect":
-            meta_dir = self.volume_root / "_meta"
-            meta_dir.mkdir(parents=True, exist_ok=True)
-            manifest = {"schema_version": 2, "node_count": 1, "installed_pack_count": 0}
-            (meta_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            (meta_dir / "object_info.json").write_text(
-                json.dumps({"SaveImage": {"input": {"required": {}}, "output": [], "output_node": True}}),
-                encoding="utf-8",
-            )
+            manifest = self._seed_introspect_meta()
             return web.json_response({"id": "rp-intro-1", "status": "COMPLETED", "output": [manifest]})
         return web.json_response({"id": "rp-1", "status": "COMPLETED", "output": {}})
 
@@ -468,7 +533,14 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     ).json()
     assert st4["endpoint"]["network_volume_id"] == created_vol_id
     assert st4["endpoint"]["gpu_pools"] == ["ADA_24", "AMPERE_24"]
+    assert platform.endpoints[-1]["flashboot"] == "FLASHBOOT"
     assert st4["current_step"] == "metadata_sync"
+
+    # Step 5 progress & purge endpoints work cleanly
+    prog_idle = await (await client.get("/api/remote/setup/step/introspect/progress")).json()
+    assert prog_idle["active"] is False
+    purge_res = await (await client.post("/api/remote/setup/step/introspect/purge")).json()
+    assert purge_res["purged"] is True
 
     # --- STEP 5: Initial Introspection -> READY! ---
     st5 = await (
@@ -478,6 +550,9 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     assert st5["current_step"] is None
     assert st5["completed_count"] == 5
     assert all(s["status"] == "ok" for s in st5["steps"])
+    prog_done = await (await client.get("/api/remote/setup/step/introspect/progress")).json()
+    assert prog_done["phase"] == "completed"
+    assert prog_done["percent"] == 100
 
     # Security check: raw secrets NEVER appear in GET /api/remote/setup/status
     final_raw = await (await client.get("/api/remote/setup/status")).text()

@@ -90,6 +90,8 @@ class FakeRunPodServerless:
     async def handle_run(self, request: web.Request) -> web.Response:
         body = await request.json()
         job_input = body["input"]
+        if job_input.get("mode") == "introspect":
+            return await self.handle_runsync(request)
         rp_id = f"rp-{uuid.uuid4().hex[:8]}"
         pid = job_input["prompt_id"]
         self.jobs[rp_id] = {

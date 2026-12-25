@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import logging
 import mimetypes
@@ -25,7 +26,7 @@ import tarfile
 import time
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from comfyui_remote.config import (
     DEFAULT_MODEL_FOLDERS,
@@ -375,30 +376,66 @@ class MetadataSyncService:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(extracted.read())
 
-    async def trigger_remote_introspect(self, timeout_seconds: float = 180.0) -> dict[str, Any]:
+    async def trigger_remote_introspect(
+        self,
+        timeout_seconds: float = 360.0,
+        on_progress: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> dict[str, Any]:
         """Run a RunPod `introspect` job on a GPU worker and then pull `_meta` via S3."""
         if self.runpod_client is None or not self.runpod_client.configured:
             raise RuntimeError("RunPod client is not configured for remote introspection.")
 
-        resp = await self.runpod_client.runsync(
-            {"mode": "introspect", "write_to_volume": True},
-            timeout_seconds=timeout_seconds,
-        )
-        status = resp.get("status")
+        started = time.monotonic()
+
+        async def _emit(phase: str, **extra: Any) -> None:
+            if on_progress is None:
+                return
+            evt = {
+                "phase": phase,
+                "elapsed_seconds": round(time.monotonic() - started, 1),
+                **extra,
+            }
+            res = on_progress(evt)
+            if inspect.isawaitable(res):
+                await res
+
+        await _emit("submitting", job_status="SUBMITTING")
+        resp = await self.runpod_client.run({"mode": "introspect", "write_to_volume": True})
+        status = str(resp.get("status") or "IN_QUEUE").upper()
         job_id = resp.get("id")
+        await _emit(
+            "running" if status == "IN_PROGRESS" else "queued",
+            job_id=job_id,
+            job_status=status,
+        )
+
         if status in ("IN_QUEUE", "IN_PROGRESS") and job_id:
-            deadline = time.monotonic() + timeout_seconds
+            deadline = started + timeout_seconds
             while time.monotonic() < deadline:
                 await asyncio.sleep(2.0)
                 resp = await self.runpod_client.status(job_id)
-                status = resp.get("status")
+                status = str(resp.get("status") or "").upper()
+                await _emit(
+                    "running" if status == "IN_PROGRESS" else "queued",
+                    job_id=job_id,
+                    job_status=status,
+                )
                 if status in ("COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"):
                     break
 
         if status != "COMPLETED":
-            raise RuntimeError(f"Introspect job did not complete (status={status}): {resp}")
+            err_detail = resp.get("error") if isinstance(resp, dict) else None
+            msg = (
+                f"Introspect job failed ({status}): {err_detail}"
+                if err_detail
+                else f"Introspect job did not complete within {int(timeout_seconds)}s (status={status}): {resp}"
+            )
+            await _emit("error", job_id=job_id, job_status=status, error=msg)
+            raise RuntimeError(msg)
 
+        await _emit("syncing", job_id=job_id, job_status=status)
         sync_result = await self.sync_from_volume(force=True)
+        await _emit("completed", job_id=job_id, job_status=status)
         return {
             "introspect_response": resp.get("output"),
             "sync": sync_result,

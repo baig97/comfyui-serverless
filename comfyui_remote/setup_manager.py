@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -124,6 +125,20 @@ class SetupManager:
         self._on_reconfigure = on_reconfigure
         self._on_soft_reboot = on_soft_reboot
         self._storage_probe_factory = storage_probe_factory or RunPodS3Storage
+        self._introspect_progress: dict[str, Any] = {
+            "active": False,
+            "action": None,
+            "phase": "idle",
+            "percent": 0,
+            "message": "",
+            "detail": "",
+            "warning": None,
+            "job_id": None,
+            "job_status": None,
+            "started_at": None,
+            "elapsed_seconds": 0.0,
+            "workers": None,
+        }
 
     def _safe_config_summary(self) -> dict[str, Any]:
         cfg = self._get_config()
@@ -696,7 +711,7 @@ class SetupManager:
                 execution_timeout=int(body.get("execution_timeout", 600)),
                 container_disk_gb=int(body.get("container_disk_gb", 20)),
                 gpu_count=int(body.get("gpu_count", 1)),
-                flashboot=str(body.get("flashboot") or "").strip() or None,
+                flashboot=str(body.get("flashboot") or "FLASHBOOT").strip() or "FLASHBOOT",
             )
             env_updates = {
                 "RUNPOD_ENDPOINT_ID": ep["id"],
@@ -718,22 +733,167 @@ class SetupManager:
         status = await self.evaluate_status()
         return {"endpoint": ep, **status}
 
+    async def get_introspect_progress(self) -> dict[str, Any]:
+        """Return live Step 5 progress enriched with real-time RunPod worker states."""
+        state = dict(self._introspect_progress)
+        started_at = state.get("started_at")
+        if state.get("active") and isinstance(started_at, (int, float)):
+            state["elapsed_seconds"] = round(max(0.0, time.monotonic() - started_at), 1)
+
+        cfg = self._get_config()
+        if (
+            state.get("active")
+            and state.get("action") == "introspect"
+            and state.get("phase") in ("submitting", "queued", "initializing", "running")
+            and cfg.runpod.api_key
+            and cfg.runpod.endpoint_id
+        ):
+            try:
+                worker_info = await self._get_control().list_workers(cfg.runpod.endpoint_id)
+                summary = worker_info.get("summary") or {}
+                workers = worker_info.get("workers") or []
+                state["workers"] = summary
+                gpu_names = sorted({w["gpu_type"] for w in workers if w.get("gpu_type")})
+                gpu_suffix = f" on {', '.join(gpu_names)}" if gpu_names else ""
+
+                if state.get("job_status") == "IN_PROGRESS" or summary.get("running", 0) > 0:
+                    state["phase"] = "running"
+                    state["percent"] = max(int(state.get("percent", 0)), 72)
+                    state["message"] = f"Worker running{gpu_suffix} — starting ComfyUI & snapshotting nodes…"
+                    state["detail"] = "Usually takes 10–25 seconds once the container starts."
+                elif summary.get("initializing", 0) > 0:
+                    state["phase"] = "initializing"
+                    elapsed = float(state.get("elapsed_seconds", 0.0))
+                    # Smoothly advance from 25% -> 65% during image pull/unpack
+                    est = min(65, 25 + int((elapsed / 120.0) * 40))
+                    state["percent"] = max(int(state.get("percent", 0)), est)
+                    state["message"] = f"Cold-starting Serverless worker{gpu_suffix} (pulling/unpacking container image)…"
+                    state["detail"] = (
+                        "First-ever pull of a fresh image takes ~1–2.5 min; cached/FlashBoot starts take ~10–30s."
+                    )
+                elif summary.get("idle", 0) > 0:
+                    state["phase"] = "queued"
+                    state["percent"] = max(int(state.get("percent", 0)), 55)
+                    state["message"] = f"Worker ready{gpu_suffix} — dispatching introspection job…"
+                    state["detail"] = "Container image is loaded and ready to execute."
+                elif summary.get("throttled", 0) > 0:
+                    state["phase"] = "queued"
+                    state["percent"] = max(int(state.get("percent", 0)), 20)
+                    dc = cfg.volume.region.upper() if cfg.volume.region else "your datacenter"
+                    state["message"] = f"Waiting for an available GPU slot in {dc} (worker throttled)…"
+                    state["detail"] = "RunPod will assign a GPU as soon as capacity frees up in your selected pool."
+
+                if (
+                    summary.get("unhealthy", 0) > 0
+                    and summary.get("running", 0) == 0
+                    and summary.get("idle", 0) == 0
+                ):
+                    state["warning"] = (
+                        f"{summary['unhealthy']} worker(s) became UNHEALTHY during startup. "
+                        "If this persists, check your worker image logs in RunPod Console or purge the queue."
+                    )
+            except Exception as exc:
+                logger.debug("Worker progress poll skipped: %s", exc)
+
+        # Strip monotonic timestamp before serializing to client
+        state.pop("started_at", None)
+        return state
+
     async def apply_introspect(self, body: dict[str, Any]) -> dict[str, Any]:
         action = str(body.get("action") or "sync").lower()
         metadata = self._get_metadata()
-        if action == "introspect":
-            timeout = float(body.get("timeout", 180.0))
-            result = await metadata.trigger_remote_introspect(timeout_seconds=timeout)
-        elif action == "sync":
-            result = await metadata.sync_from_volume(force=True)
-        else:
-            raise ValueError(f"Unsupported metadata action: {action!r}")
+        started_at = time.monotonic()
 
-        if self._on_soft_reboot is not None:
-            await self._on_soft_reboot()
+        self._introspect_progress = {
+            "active": True,
+            "action": action,
+            "phase": "submitting" if action == "introspect" else "syncing",
+            "percent": 10 if action == "introspect" else 35,
+            "message": (
+                "Submitting introspection job to RunPod Serverless…"
+                if action == "introspect"
+                else "Syncing node metadata & models from Network Volume via S3…"
+            ),
+            "detail": (
+                "Waking 1 Serverless worker to snapshot /object_info and extensions."
+                if action == "introspect"
+                else "Zero GPU cost — reading directly from your volume."
+            ),
+            "warning": None,
+            "job_id": None,
+            "job_status": None,
+            "started_at": started_at,
+            "elapsed_seconds": 0.0,
+            "workers": None,
+        }
 
-        status = await self.evaluate_status()
-        return {"sync_result": result, **status}
+        def _on_progress(evt: dict[str, Any]) -> None:
+            phase = str(evt.get("phase") or "queued")
+            job_status = evt.get("job_status")
+            job_id = evt.get("job_id")
+            elapsed = float(evt.get("elapsed_seconds") or 0.0)
+            self._introspect_progress["phase"] = phase
+            self._introspect_progress["elapsed_seconds"] = elapsed
+            if job_id:
+                self._introspect_progress["job_id"] = job_id
+            if job_status:
+                self._introspect_progress["job_status"] = job_status
+            if phase == "queued":
+                self._introspect_progress["percent"] = max(self._introspect_progress["percent"], 20)
+                self._introspect_progress["message"] = "Job queued on RunPod — provisioning Serverless GPU worker…"
+                self._introspect_progress["detail"] = (
+                    "First cold start pulls the worker image (~1–2.5 min); warm/FlashBoot starts take ~10–30s."
+                )
+            elif phase == "running":
+                self._introspect_progress["percent"] = max(self._introspect_progress["percent"], 72)
+                self._introspect_progress["message"] = "Worker running — starting ComfyUI & snapshotting node schemas…"
+                self._introspect_progress["detail"] = "Usually takes 10–25 seconds once the container starts."
+            elif phase == "syncing":
+                self._introspect_progress["percent"] = 90
+                self._introspect_progress["message"] = "Downloading _meta/ bundle from Network Volume via S3…"
+                self._introspect_progress["detail"] = "Almost done — loading node definitions into your local UI."
+            elif phase == "completed":
+                self._introspect_progress["percent"] = 100
+                self._introspect_progress["message"] = "Introspection & sync complete!"
+                self._introspect_progress["detail"] = ""
+
+        try:
+            if action == "introspect":
+                timeout = float(body.get("timeout", 360.0))
+                result = await metadata.trigger_remote_introspect(
+                    timeout_seconds=timeout,
+                    on_progress=_on_progress,
+                )
+            elif action == "sync":
+                result = await metadata.sync_from_volume(force=True)
+            else:
+                raise ValueError(f"Unsupported metadata action: {action!r}")
+
+            if self._on_soft_reboot is not None:
+                await self._on_soft_reboot()
+
+            self._introspect_progress.update(
+                {
+                    "active": False,
+                    "phase": "completed",
+                    "percent": 100,
+                    "message": "Node schema & metadata sync complete.",
+                    "detail": "",
+                    "elapsed_seconds": round(time.monotonic() - started_at, 1),
+                }
+            )
+            status = await self.evaluate_status()
+            return {"sync_result": result, **status}
+        except Exception as exc:
+            self._introspect_progress.update(
+                {
+                    "active": False,
+                    "phase": "error",
+                    "message": str(exc),
+                    "elapsed_seconds": round(time.monotonic() - started_at, 1),
+                }
+            )
+            raise
 
     # --- Route registration ---
 
@@ -798,6 +958,18 @@ class SetupManager:
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+
+        @routes.get("/remote/setup/step/introspect/progress")
+        async def step_introspect_progress(request: web.Request) -> web.Response:
+            return web.json_response(await self.get_introspect_progress())
+
+        @routes.post("/remote/setup/step/introspect/purge")
+        async def step_introspect_purge(request: web.Request) -> web.Response:
+            try:
+                res = await self._get_runpod().purge_queue()
+                return web.json_response({"purged": True, "result": res})
+            except Exception as exc:
                 return web.json_response({"error": str(exc)}, status=502)
 
         @routes.post("/remote/setup/step/introspect")
