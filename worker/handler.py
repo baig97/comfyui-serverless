@@ -457,15 +457,20 @@ class ComfyWorkerBridge:
         return False
 
     @contextmanager
-    def _volume_install_lock(self) -> Iterator[None]:
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self.runtime_dir / ".install.lock"
+    def _volume_lock(self, lock_path: Path) -> Iterator[None]:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a+") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             try:
                 yield
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def _volume_install_lock(self) -> Iterator[None]:
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        with self._volume_lock(self.runtime_dir / ".install.lock"):
+            yield
 
     async def _http_json(
         self,
@@ -1267,6 +1272,217 @@ class ComfyWorkerBridge:
     def _atomic_write_json(cls, path: Path, obj: Any) -> None:
         cls._atomic_write_bytes(path, json.dumps(obj, separators=(",", ":")).encode("utf-8"))
 
+    # --- Remote Model Direct Downloader ---
+
+    _ALLOWED_MODEL_HOST_SUFFIXES = (
+        "huggingface.co",
+        "hf.co",
+        "civitai.com",
+        "civitai.red",
+    )
+    _ALLOWED_EXACT_MODEL_URLS = frozenset(
+        {
+            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+        }
+    )
+    _LEGACY_FOLDER_MAP = {
+        "unet": "diffusion_models",
+        "clip": "text_encoders",
+        "t2i_adapter": "controlnet",
+        "upscalers": "upscale_models",
+    }
+
+    @classmethod
+    def _validate_model_url(cls, url: str) -> urllib.parse.ParseResult:
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme not in ("https", "http") or not parsed.hostname:
+            raise ValueError(f"Unsupported model download URL: {url!r}")
+        if url.strip() in cls._ALLOWED_EXACT_MODEL_URLS:
+            return parsed
+        host = parsed.hostname.lower()
+        if host in ("127.0.0.1", "localhost") and os.environ.get("COMFY_REMOTE_ALLOW_LOCAL_MODEL_URL") == "1":
+            return parsed
+        if parsed.scheme != "https":
+            raise ValueError(f"Only HTTPS model download URLs are permitted: {url!r}")
+        if not any(host == s or host.endswith("." + s) for s in cls._ALLOWED_MODEL_HOST_SUFFIXES):
+            raise ValueError(
+                f"Host '{host}' is not on the trusted model download allowlist "
+                f"({', '.join(cls._ALLOWED_MODEL_HOST_SUFFIXES)})."
+            )
+        return parsed
+
+    @classmethod
+    def _resolve_model_target(cls, volume_root: Path, directory: str, filename: str) -> tuple[str, str, Path]:
+        raw_dir = str(directory or "").strip().strip("/").replace("\\", "/")
+        if not raw_dir or ".." in raw_dir.split("/") or raw_dir.startswith("."):
+            raise ValueError(f"Invalid model directory: {directory!r}")
+        canonical_dir = cls._LEGACY_FOLDER_MAP.get(raw_dir.lower(), raw_dir)
+        if not re.match(r"^[A-Za-z0-9_.-]+$", canonical_dir):
+            raise ValueError(f"Invalid model directory name: {canonical_dir!r}")
+
+        raw_name = str(filename or "").strip().replace("\\", "/").lstrip("/")
+        parts = [p for p in raw_name.split("/") if p]
+        if not parts or any(p in (".", "..") or "\x00" in p for p in parts):
+            raise ValueError(f"Invalid model filename: {filename!r}")
+        rel_name = "/".join(parts)
+
+        models_root = (volume_root / "models").resolve()
+        target = (models_root / canonical_dir / rel_name).resolve()
+        if models_root not in target.parents:
+            raise ValueError(f"Model path escapes volume models directory: {filename!r}")
+        return canonical_dir, rel_name, target
+
+    @staticmethod
+    def _auth_headers_for_host(
+        hostname: str, hf_token: str | None, civitai_token: str | None
+    ) -> dict[str, str]:
+        host = hostname.lower()
+        headers = {"User-Agent": "ComfyUI-Remote-Worker/1.0"}
+        if hf_token and (host == "huggingface.co" or host.endswith(".huggingface.co") or host == "hf.co"):
+            headers["Authorization"] = f"Bearer {hf_token.strip()}"
+        elif civitai_token and (host == "civitai.com" or host.endswith(".civitai.com") or host == "civitai.red"):
+            headers["Authorization"] = f"Bearer {civitai_token.strip()}"
+        return headers
+
+    async def download_model(self, job_input: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+        """Stream a model file directly onto `/runpod-volume/models/<dir>/<filename>` with resume & progress."""
+        url = str(job_input.get("url") or "").strip()
+        directory = str(job_input.get("directory") or "").strip()
+        filename = str(job_input.get("filename") or "").strip()
+        resume = bool(job_input.get("resume", True))
+        overwrite = bool(job_input.get("overwrite", False))
+        hf_token = str(job_input.get("hf_token") or os.environ.get("HF_TOKEN") or "").strip() or None
+        civitai_token = (
+            str(job_input.get("civitai_token") or os.environ.get("CIVITAI_API_KEY") or "").strip() or None
+        )
+
+        parsed = self._validate_model_url(url)
+        canonical_dir, rel_name, target_path = self._resolve_model_target(
+            self.volume_root, directory, filename
+        )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        rel_key = f"models/{canonical_dir}/{rel_name}"
+
+        lock_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{canonical_dir}_{rel_name}")[:120]
+        lock_path = self.volume_root / "models" / f".dl_{lock_safe}.lock"
+        part_path = target_path.with_name(f".{target_path.name}.part")
+
+        with self._volume_lock(lock_path):
+            if target_path.is_file() and not overwrite:
+                size = target_path.stat().st_size
+                yield {
+                    "kind": "download_complete",
+                    "status": "completed",
+                    "directory": canonical_dir,
+                    "filename": rel_name,
+                    "relative_key": rel_key,
+                    "received_bytes": size,
+                    "total_bytes": size,
+                    "progress": 1.0,
+                    "already_existed": True,
+                }
+                return
+
+            existing_bytes = part_path.stat().st_size if (resume and part_path.is_file()) else 0
+            headers = self._auth_headers_for_host(parsed.hostname or "", hf_token, civitai_token)
+            if existing_bytes > 0:
+                headers["Range"] = f"bytes={existing_bytes}-"
+
+            timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                resp = await session.get(url, headers=headers, allow_redirects=True)
+                try:
+                    # If Range failed with 416, restart cleanly from byte 0
+                    if resp.status == 416 and existing_bytes > 0:
+                        await resp.release()
+                        existing_bytes = 0
+                        headers.pop("Range", None)
+                        resp = await session.get(url, headers=headers, allow_redirects=True)
+
+                    if resp.status in (401, 403):
+                        host = (parsed.hostname or "").lower()
+                        hint = (
+                            "This Hugging Face model may be gated — accept its license on Hugging Face and configure HF_TOKEN."
+                            if "huggingface" in host or host == "hf.co"
+                            else "Authentication required — check your API token for this host."
+                        )
+                        raise RuntimeError(f"Download unauthorized (HTTP {resp.status}) for {rel_name}: {hint}")
+                    if resp.status not in (200, 206):
+                        raise RuntimeError(f"Model download failed with HTTP {resp.status} for {url}")
+
+                    resuming = resp.status == 206 and existing_bytes > 0
+                    mode = "ab" if resuming else "wb"
+                    received = existing_bytes if resuming else 0
+
+                    content_len = resp.headers.get("Content-Length")
+                    total_bytes: int | None = None
+                    if resp.status == 206:
+                        cr = resp.headers.get("Content-Range", "")
+                        m_cr = re.search(r"/(\d+)$", cr)
+                        if m_cr:
+                            total_bytes = int(m_cr.group(1))
+                        elif content_len and content_len.isdigit():
+                            total_bytes = received + int(content_len)
+                    elif content_len and content_len.isdigit():
+                        total_bytes = int(content_len)
+
+                    yield {
+                        "kind": "download_progress",
+                        "status": "downloading",
+                        "directory": canonical_dir,
+                        "filename": rel_name,
+                        "received_bytes": received,
+                        "total_bytes": total_bytes,
+                        "progress": (received / total_bytes) if (total_bytes and total_bytes > 0) else None,
+                    }
+
+                    last_emit_ts = time.monotonic()
+                    last_emit_bytes = received
+                    chunk_size = 1024 * 1024  # 1 MiB
+
+                    with part_path.open(mode) as fh:
+                        async for chunk in resp.content.iter_chunked(chunk_size):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            received += len(chunk)
+                            now = time.monotonic()
+                            if (now - last_emit_ts) >= 0.5 or (received - last_emit_bytes) >= 8 * 1024 * 1024:
+                                last_emit_ts = now
+                                last_emit_bytes = received
+                                yield {
+                                    "kind": "download_progress",
+                                    "status": "downloading",
+                                    "directory": canonical_dir,
+                                    "filename": rel_name,
+                                    "received_bytes": received,
+                                    "total_bytes": total_bytes,
+                                    "progress": (received / total_bytes)
+                                    if (total_bytes and total_bytes > 0)
+                                    else None,
+                                }
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                finally:
+                    resp.release()
+
+            os.replace(part_path, target_path)
+            if hasattr(os, "sync"):
+                os.sync()
+
+            final_size = target_path.stat().st_size
+            yield {
+                "kind": "download_complete",
+                "status": "completed",
+                "directory": canonical_dir,
+                "filename": rel_name,
+                "relative_key": rel_key,
+                "received_bytes": final_size,
+                "total_bytes": final_size,
+                "progress": 1.0,
+                "already_existed": False,
+            }
+
 
 _process_manager = ComfyProcessManager() if COMFY_MANAGED_PROCESS else None
 _default_bridge = ComfyWorkerBridge(process_manager=_process_manager)
@@ -1274,11 +1490,18 @@ _default_bridge = ComfyWorkerBridge(process_manager=_process_manager)
 
 async def handler(job: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
     """RunPod Serverless async generator handler."""
-    if _process_manager is not None:
-        await _process_manager.start()
-
     job_input = job.get("input") or {}
     mode = str(job_input.get("mode", "execute")).lower()
+
+    # Model downloads write directly onto /runpod-volume/models/ and do NOT need
+    # headless ComfyUI booted first — skip ComfyUI startup for instant streaming.
+    if mode == "download_model":
+        async for chunk in _default_bridge.download_model(job_input):
+            yield chunk
+        return
+
+    if _process_manager is not None:
+        await _process_manager.start()
 
     if mode == "health":
         yield await _default_bridge.health()
@@ -1300,7 +1523,7 @@ async def handler(job: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
 
     yield {
         "kind": "error",
-        "error": f"Unknown job mode: {mode!r}. Expected 'execute', 'manage_nodes', 'introspect', or 'health'.",
+        "error": f"Unknown job mode: {mode!r}. Expected 'execute', 'download_model', 'manage_nodes', 'introspect', or 'health'.",
     }
 
 
