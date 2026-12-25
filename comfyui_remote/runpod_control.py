@@ -227,6 +227,9 @@ class RunPodControlClient:
                             if isinstance(parsed, dict)
                             else raw
                         )
+                        errors = parsed.get("errors") if isinstance(parsed, dict) else None
+                        if errors:
+                            detail = f"{detail} ({json.dumps(errors)})"
                         raise RunPodAPIError(
                             f"RunPod API error on {method} {path} (HTTP {resp.status}): {detail}",
                             status_code=resp.status,
@@ -424,14 +427,24 @@ class RunPodControlClient:
                 or []
             )
             workers = ep.get("workers") if isinstance(ep.get("workers"), dict) else {}
-            vol_id = (
-                ep.get("networkVolumeId")
-                or ep.get("network_volume_id")
-                or ep.get("networkVolume")
-                or ""
-            )
-            if isinstance(vol_id, dict):
-                vol_id = vol_id.get("id", "")
+            vol_id = ""
+            mounts = ep.get("mounts")
+            if isinstance(mounts, dict):
+                net_mounts = mounts.get("network") or mounts.get("global") or []
+                if isinstance(net_mounts, list) and net_mounts and isinstance(net_mounts[0], dict):
+                    vol_id = str(net_mounts[0].get("volumeId") or "")
+            if not vol_id:
+                net_vols = ep.get("networkVolumes")
+                if isinstance(net_vols, list) and net_vols:
+                    vol_id = str(net_vols[0])
+            if not vol_id:
+                raw_vid = (
+                    ep.get("networkVolumeId")
+                    or ep.get("network_volume_id")
+                    or ep.get("networkVolume")
+                    or ""
+                )
+                vol_id = str(raw_vid.get("id", "") if isinstance(raw_vid, dict) else raw_vid)
             normalized.append(
                 {
                     "id": eid,
@@ -447,6 +460,39 @@ class RunPodControlClient:
             )
         return normalized
 
+    async def list_workers(self, endpoint_id: str) -> dict[str, Any]:
+        """Return live worker summary & list for a Serverless endpoint."""
+        eid = endpoint_id.strip()
+        if not eid:
+            return {"summary": {}, "workers": []}
+        data = await self._request("GET", f"serverless/{eid}/workers")
+        if not isinstance(data, dict):
+            return {"summary": {}, "workers": []}
+        summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+        workers_raw = data.get("workers") if isinstance(data.get("workers"), list) else []
+        workers = [
+            {
+                "id": str(w.get("id") or ""),
+                "status": str(w.get("status") or "UNKNOWN").upper(),
+                "gpu_type": str(w.get("gpuTypeId") or w.get("gpu_type") or ""),
+                "data_center": str(w.get("dataCenterId") or ""),
+                "started_at": w.get("startedAt"),
+            }
+            for w in workers_raw
+            if isinstance(w, dict)
+        ]
+        return {
+            "summary": {
+                "idle": int(summary.get("idle", 0)),
+                "initializing": int(summary.get("initializing", 0)),
+                "running": int(summary.get("running", 0)),
+                "throttled": int(summary.get("throttled", 0)),
+                "unhealthy": int(summary.get("unhealthy", 0)),
+                "total": int(summary.get("total", len(workers))),
+            },
+            "workers": workers,
+        }
+
     async def create_endpoint(
         self,
         *,
@@ -461,23 +507,30 @@ class RunPodControlClient:
         execution_timeout: int = 600,
         container_disk_gb: int = 20,
         gpu_count: int = 1,
-        flashboot: str | None = None,
+        flashboot: str | None = "FLASHBOOT",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "name": name.strip(),
             "image": image.strip(),
             "type": "QUEUE",
+            "scaling": {
+                "type": "QUEUE_DELAY",
+                "queueDelay": 4,
+            },
             "gpu": {"pools": gpu_pools, "count": int(gpu_count)},
             "workers": {
                 "min": int(min_workers),
                 "max": int(max_workers),
                 "idleTimeout": int(idle_timeout),
             },
-            "executionTimeout": int(execution_timeout),
+            # RunPod API v2 expects `timeout` in milliseconds
+            "timeout": int(execution_timeout) * 1000,
             "disk": int(container_disk_gb),
         }
         if network_volume_id:
-            payload["networkVolumeId"] = network_volume_id.strip()
+            payload["mounts"] = {
+                "network": [{"volumeId": network_volume_id.strip()}]
+            }
         if data_center_ids:
             payload["dataCenterIds"] = list(data_center_ids)
         if flashboot:
@@ -486,10 +539,16 @@ class RunPodControlClient:
         created = await self._request("POST", "serverless", json_body=payload)
         if not isinstance(created, dict):
             raise RunPodError(f"Unexpected create_endpoint response: {created}")
+        created_vol_id = network_volume_id or ""
+        created_mounts = created.get("mounts")
+        if isinstance(created_mounts, dict):
+            net_m = created_mounts.get("network") or []
+            if isinstance(net_m, list) and net_m and isinstance(net_m[0], dict):
+                created_vol_id = str(net_m[0].get("volumeId") or created_vol_id)
         return {
             "id": str(created.get("id") or ""),
             "name": str(created.get("name") or name),
             "image": str(created.get("image") or image),
-            "network_volume_id": str(created.get("networkVolumeId") or network_volume_id or ""),
+            "network_volume_id": created_vol_id,
             "gpu_pools": gpu_pools,
         }

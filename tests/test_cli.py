@@ -11,7 +11,10 @@ from comfyui_remote.cli import main
 from tests.conftest import seed_sample_volume
 
 
-def test_cli_sync_and_models(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_sync_and_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
     vol = tmp_path / "volume"
     seed_sample_volume(vol)
     cfg_file = tmp_path / "cfg.yaml"

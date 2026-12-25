@@ -184,3 +184,7 @@ class RunPodClient:
     async def health(self) -> dict[str, Any]:
         """Fetch endpoint worker/queue health (`GET /health`)."""
         return await self._request("GET", "health")
+
+    async def purge_queue(self) -> dict[str, Any]:
+        """Purge all queued jobs on this Serverless endpoint (`POST /purge-queue`)."""
+        return await self._request("POST", "purge-queue")

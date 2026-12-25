@@ -251,7 +251,9 @@ def load_config(
     if env_file:
         load_dotenv(dotenv_path=env_file, override=False)
     else:
-        load_dotenv(override=False)
+        cwd_env = Path.cwd() / ".env"
+        if cwd_env.is_file():
+            load_dotenv(dotenv_path=cwd_env, override=False)
 
     yaml_data: dict[str, Any] = {}
     if config_file:
