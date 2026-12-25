@@ -637,8 +637,10 @@ class RemoteSetupUI {
     } else if (stepId === "serverless_endpoint") {
       try {
         this.endpointOptions = await apiJson("/api/remote/setup/options/endpoints");
-        const hasExisting = (this.endpointOptions.existing_endpoints || []).length > 0;
-        this.endpointTab = hasExisting ? "select" : "create";
+        const existingEps = this.endpointOptions.existing_endpoints || [];
+        const volId = this.endpointOptions.volume_id || "";
+        const hasVolumeMatchedEp = volId && existingEps.some((ep) => ep.network_volume_id === volId);
+        this.endpointTab = hasVolumeMatchedEp ? "select" : "create";
         // Pre-select the best compatible pool in the volume's datacenter (preferring HIGH stock 24GB like ADA_24)
         const compatible = (this.endpointOptions.gpu_pools || []).filter((p) => p.available_in_volume_dc);
         if (this.selectedPools.size === 0 && compatible.length > 0) {

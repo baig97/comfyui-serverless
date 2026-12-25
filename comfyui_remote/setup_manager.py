@@ -390,8 +390,10 @@ class SetupManager:
             )
         else:
             ep_match: dict[str, Any] | None = None
+            control_list_ok = False
             try:
                 all_eps = await control.list_endpoints()
+                control_list_ok = True
                 for ep in all_eps:
                     if ep["id"] == cfg.runpod.endpoint_id:
                         ep_match = ep
@@ -399,48 +401,65 @@ class SetupManager:
             except Exception as exc:
                 logger.debug("Could not list endpoints via control API: %s", exc)
 
-            try:
-                ep_health = await runpod.health()
-                vol_warning = None
-                if (
-                    ep_match is not None
-                    and cfg.volume.volume_id
-                    and ep_match.get("network_volume_id")
-                    and ep_match["network_volume_id"] != cfg.volume.volume_id
-                ):
-                    vol_warning = (
-                        f"Endpoint mounts volume '{ep_match['network_volume_id']}' "
-                        f"instead of configured volume '{cfg.volume.volume_id}'."
-                    )
-                endpoint_ok = True
+            if control_list_ok and ep_match is None:
+                # RunPod's inference `/health` can continue returning HTTP 200 briefly
+                # for deleted endpoints; trust the authoritative Control API list.
                 steps.append(
                     {
                         "id": "serverless_endpoint",
                         "level": 4,
                         "title": "Serverless GPU Endpoint",
-                        "status": "ok",
+                        "status": "missing",
                         "message": (
-                            f"Serverless endpoint '{ep_match['name'] if ep_match else cfg.runpod.endpoint_id}' is reachable."
-                            + (f" Warning: {vol_warning}" if vol_warning else "")
+                            f"Configured Serverless endpoint '{cfg.runpod.endpoint_id}' was not found on "
+                            "your RunPod account (it may have been deleted). Create a new endpoint or select an existing one."
                         ),
-                        "details": {
-                            "endpoint": ep_match,
-                            "health": ep_health,
-                            "volume_warning": vol_warning,
-                        },
+                        "details": {"deleted_endpoint_id": cfg.runpod.endpoint_id},
                     }
                 )
-            except Exception as exc:
-                steps.append(
-                    {
-                        "id": "serverless_endpoint",
-                        "level": 4,
-                        "title": "Serverless GPU Endpoint",
-                        "status": "error",
-                        "message": f"Serverless endpoint '{cfg.runpod.endpoint_id}' check failed: {exc}",
-                        "details": {"endpoint": ep_match},
-                    }
-                )
+            else:
+                try:
+                    ep_health = await runpod.health()
+                    vol_warning = None
+                    if (
+                        ep_match is not None
+                        and cfg.volume.volume_id
+                        and ep_match.get("network_volume_id")
+                        and ep_match["network_volume_id"] != cfg.volume.volume_id
+                    ):
+                        vol_warning = (
+                            f"Endpoint mounts volume '{ep_match['network_volume_id']}' "
+                            f"instead of configured volume '{cfg.volume.volume_id}'."
+                        )
+                    endpoint_ok = True
+                    steps.append(
+                        {
+                            "id": "serverless_endpoint",
+                            "level": 4,
+                            "title": "Serverless GPU Endpoint",
+                            "status": "ok",
+                            "message": (
+                                f"Serverless endpoint '{ep_match['name'] if ep_match else cfg.runpod.endpoint_id}' is reachable."
+                                + (f" Warning: {vol_warning}" if vol_warning else "")
+                            ),
+                            "details": {
+                                "endpoint": ep_match,
+                                "health": ep_health,
+                                "volume_warning": vol_warning,
+                            },
+                        }
+                    )
+                except Exception as exc:
+                    steps.append(
+                        {
+                            "id": "serverless_endpoint",
+                            "level": 4,
+                            "title": "Serverless GPU Endpoint",
+                            "status": "error",
+                            "message": f"Serverless endpoint '{cfg.runpod.endpoint_id}' check failed: {exc}",
+                            "details": {"endpoint": ep_match},
+                        }
+                    )
 
         # --- Level 5: Worker Node Schema Sync ---
         meta_ok = False

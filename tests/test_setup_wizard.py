@@ -602,4 +602,14 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     assert f"RUNPOD_ENDPOINT_ID={st4['endpoint']['id']}" in env_text
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
 
+    # Deletion detection: even if RunPod's inference `/health` still returns 200
+    # briefly after an endpoint is deleted, removing it from Control API list
+    # must immediately re-open Step 4 (`serverless_endpoint` -> `missing`).
+    platform.endpoints.clear()
+    after_del = await (await client.get("/api/remote/setup/status")).json()
+    assert after_del["ready"] is False
+    assert after_del["current_step"] == "serverless_endpoint"
+    ep_step = next(s for s in after_del["steps"] if s["id"] == "serverless_endpoint")
+    assert ep_step["status"] == "missing"
+
     await client.close()
