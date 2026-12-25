@@ -1,0 +1,34 @@
+name: CI Tests & Syntax Checks
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install package and test dependencies
+        run: pip install -e ".[dev,templates]"
+
+      - name: Validate worker scripts & frontend ES module syntax
+        run: |
+          bash -n worker/start.sh
+          python -m py_compile worker/handler.py
+          node --input-type=module --check < comfyui_remote/web_extensions/setup_wizard.js
+
+      - name: Run pytest suite
+        run: pytest -v

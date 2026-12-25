@@ -1,0 +1,19 @@
+# Keep Docker build context lean and guarantee secrets never enter the image
+.git/
+.github/
+.venv/
+venv/
+.pytest_cache/
+.comfyui_remote_data/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+tests/
+comfyui_remote/

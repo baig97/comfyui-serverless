@@ -1,0 +1,815 @@
+"""Multi-level Setup & Readiness Checklist Engine for ComfyUI Remote.
+
+Evaluates 5 ordered readiness levels:
+1. `runpod_api_key`       - RUNPOD_API_KEY configured & verified against RunPod API v2
+2. `network_volume`       - Target Network Volume (by ID or name) exists on RunPod
+3. `s3_credentials`       - RunPod S3 API keys configured & verified against the volume
+4. `serverless_endpoint`  - Serverless endpoint configured, reachable & volume-attached
+5. `metadata_sync`        - Worker `_meta/object_info.json` synced locally
+
+Provides dynamic live option loaders (zero hardcoded RunPod datacenters/GPUs),
+atomic `.env` persistence (`0600`), and live server reconfiguration without restarts.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from aiohttp import web
+
+from comfyui_remote.config import RemoteConfig, VolumeS3Config
+from comfyui_remote.metadata_sync import MetadataSyncService
+from comfyui_remote.runpod_client import RunPodClient, RunPodError
+from comfyui_remote.runpod_control import RunPodControlClient, build_serverless_gpu_pools
+from comfyui_remote.storage import RunPodS3Storage, StorageBackend
+
+logger = logging.getLogger(__name__)
+
+_ENV_KEY_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 6:
+        return "****"
+    return f"{value[:3]}****{value[-4:]}"
+
+
+def _format_env_value(value: str) -> str:
+    if not value:
+        return ""
+    if any(ch in value for ch in (' ', '#', '"', "'", "\n", "\r", "$")):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return f'"{escaped}"'
+    return value
+
+
+def persist_env_updates(env_path: Path, updates: dict[str, str]) -> Path:
+    """Atomically update keys in `.env` (preserving comments/other vars) with 0600 permissions."""
+    env_path = env_path.expanduser().resolve()
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_lines: list[str] = []
+    if env_path.is_file():
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in existing_lines:
+        m = _ENV_KEY_RE.match(line)
+        if m and m.group(1) in remaining:
+            key = m.group(1)
+            val = remaining.pop(key)
+            new_lines.append(f"{key}={_format_env_value(val)}")
+        else:
+            new_lines.append(line)
+
+    for key, val in remaining.items():
+        new_lines.append(f"{key}={_format_env_value(val)}")
+
+    content = "\n".join(new_lines) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=str(env_path.parent), prefix=".env_tmp_")
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, env_path)
+        os.chmod(env_path, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+    for key, val in updates.items():
+        os.environ[key] = val
+
+    return env_path
+
+
+class SetupManager:
+    """Orchestrates readiness checks, dynamic RunPod options, and step-by-step UI setup."""
+
+    STEP_ORDER = (
+        "runpod_api_key",
+        "network_volume",
+        "s3_credentials",
+        "serverless_endpoint",
+        "metadata_sync",
+    )
+
+    def __init__(
+        self,
+        get_config: Callable[[], RemoteConfig],
+        get_storage: Callable[[], StorageBackend],
+        get_runpod: Callable[[], RunPodClient],
+        get_control: Callable[[], RunPodControlClient],
+        get_metadata: Callable[[], MetadataSyncService],
+        on_reconfigure: Callable[[dict[str, Any]], Awaitable[None]],
+        on_soft_reboot: Callable[[], Awaitable[None]] | None = None,
+        storage_probe_factory: Callable[[VolumeS3Config], StorageBackend] | None = None,
+    ) -> None:
+        self._get_config = get_config
+        self._get_storage = get_storage
+        self._get_runpod = get_runpod
+        self._get_control = get_control
+        self._get_metadata = get_metadata
+        self._on_reconfigure = on_reconfigure
+        self._on_soft_reboot = on_soft_reboot
+        self._storage_probe_factory = storage_probe_factory or RunPodS3Storage
+
+    def _safe_config_summary(self) -> dict[str, Any]:
+        cfg = self._get_config()
+        return {
+            "has_api_key": bool(cfg.runpod.api_key),
+            "api_key_masked": mask_secret(cfg.runpod.api_key),
+            "endpoint_id": cfg.runpod.endpoint_id,
+            "default_worker_image": cfg.runpod.default_worker_image,
+            "volume_id": cfg.volume.volume_id,
+            "volume_name": cfg.volume.volume_name,
+            "volume_region": cfg.volume.region,
+            "s3_endpoint_url": cfg.volume.endpoint_url,
+            "has_s3_keys": bool(cfg.volume.access_key and cfg.volume.secret_key),
+            "s3_access_key_masked": mask_secret(cfg.volume.access_key),
+            "local_volume_mode": bool(cfg.volume.local_volume_root),
+            "env_file": str(cfg.server.env_file_path),
+        }
+
+    async def evaluate_status(self) -> dict[str, Any]:
+        """Run all 5 setup checks in dependency order and return a structured checklist."""
+        cfg = self._get_config()
+        storage = self._get_storage()
+        runpod = self._get_runpod()
+        control = self._get_control()
+        metadata = self._get_metadata()
+
+        steps: list[dict[str, Any]] = []
+        local_vol_mode = bool(cfg.volume.local_volume_root)
+
+        # --- Level 1: RunPod API Key ---
+        api_key_ok = False
+        cached_volumes: list[dict[str, Any]] = []
+        if not cfg.runpod.api_key:
+            steps.append(
+                {
+                    "id": "runpod_api_key",
+                    "level": 1,
+                    "title": "RunPod API Key",
+                    "status": "missing",
+                    "message": "RUNPOD_API_KEY is not configured.",
+                    "details": {},
+                }
+            )
+        else:
+            try:
+                cached_volumes = await control.list_network_volumes()
+                api_key_ok = True
+                steps.append(
+                    {
+                        "id": "runpod_api_key",
+                        "level": 1,
+                        "title": "RunPod API Key",
+                        "status": "ok",
+                        "message": "RunPod API key verified.",
+                        "details": {"masked": mask_secret(cfg.runpod.api_key)},
+                    }
+                )
+            except Exception as exc:
+                steps.append(
+                    {
+                        "id": "runpod_api_key",
+                        "level": 1,
+                        "title": "RunPod API Key",
+                        "status": "error",
+                        "message": f"RunPod API key validation failed: {exc}",
+                        "details": {},
+                    }
+                )
+
+        # --- Level 2: Network Volume ---
+        volume_ok = False
+        matched_volume: dict[str, Any] | None = None
+        if local_vol_mode:
+            volume_ok = True
+            steps.append(
+                {
+                    "id": "network_volume",
+                    "level": 2,
+                    "title": "Persistent Network Volume",
+                    "status": "ok",
+                    "message": f"Using local volume root: {cfg.volume.local_volume_root}",
+                    "details": {"mode": "local_volume"},
+                }
+            )
+        elif not api_key_ok:
+            steps.append(
+                {
+                    "id": "network_volume",
+                    "level": 2,
+                    "title": "Persistent Network Volume",
+                    "status": "blocked",
+                    "message": "Configure a valid RunPod API key first.",
+                    "details": {},
+                }
+            )
+        else:
+            target_id = cfg.volume.volume_id.strip()
+            target_name = cfg.volume.volume_name.strip()
+            for v in cached_volumes:
+                if target_id and v["id"] == target_id:
+                    matched_volume = v
+                    break
+            if matched_volume is None and target_name:
+                for v in cached_volumes:
+                    if v["name"].lower() == target_name.lower():
+                        matched_volume = v
+                        break
+
+            if matched_volume is not None and target_id == matched_volume["id"]:
+                volume_ok = True
+                steps.append(
+                    {
+                        "id": "network_volume",
+                        "level": 2,
+                        "title": "Persistent Network Volume",
+                        "status": "ok",
+                        "message": (
+                            f"Network volume '{matched_volume['name']}' "
+                            f"({matched_volume['size']} GB, {matched_volume['data_center']}) is ready."
+                        ),
+                        "details": {"volume": matched_volume},
+                    }
+                )
+            elif matched_volume is not None and not target_id:
+                # Matched by name, needs selection/save of volume_id
+                steps.append(
+                    {
+                        "id": "network_volume",
+                        "level": 2,
+                        "title": "Persistent Network Volume",
+                        "status": "missing",
+                        "message": (
+                            f"Found existing volume '{matched_volume['name']}' ({matched_volume['id']}). "
+                            "Confirm to bind it to your configuration."
+                        ),
+                        "details": {"suggested_volume": matched_volume},
+                    }
+                )
+            else:
+                missing_label = target_name or target_id
+                msg = (
+                    f"Network volume '{missing_label}' does not exist on your RunPod account."
+                    if missing_label
+                    else "No RunPod Network Volume is configured yet."
+                )
+                steps.append(
+                    {
+                        "id": "network_volume",
+                        "level": 2,
+                        "title": "Persistent Network Volume",
+                        "status": "missing",
+                        "message": msg,
+                        "details": {
+                            "requested_name": target_name,
+                            "requested_id": target_id,
+                            "existing_count": len(cached_volumes),
+                        },
+                    }
+                )
+
+        # --- Level 3: S3 Storage Credentials ---
+        s3_ok = False
+        if local_vol_mode:
+            s3_ok = True
+            steps.append(
+                {
+                    "id": "s3_credentials",
+                    "level": 3,
+                    "title": "Volume S3 Credentials",
+                    "status": "ok",
+                    "message": "Local volume backend active (S3 keys not required).",
+                    "details": {"mode": "local_volume"},
+                }
+            )
+        elif not volume_ok:
+            steps.append(
+                {
+                    "id": "s3_credentials",
+                    "level": 3,
+                    "title": "Volume S3 Credentials",
+                    "status": "blocked",
+                    "message": "Configure or create your Network Volume first.",
+                    "details": {},
+                }
+            )
+        elif not (cfg.volume.access_key and cfg.volume.secret_key):
+            steps.append(
+                {
+                    "id": "s3_credentials",
+                    "level": 3,
+                    "title": "Volume S3 Credentials",
+                    "status": "missing",
+                    "message": "RunPod S3 Access Key & Secret Key are required to list models and transfer images at $0 GPU cost.",
+                    "details": {
+                        "endpoint_url": cfg.volume.endpoint_url,
+                        "volume_id": cfg.volume.volume_id,
+                    },
+                }
+            )
+        else:
+            health = await storage.health_check()
+            if health.get("ok"):
+                s3_ok = True
+                steps.append(
+                    {
+                        "id": "s3_credentials",
+                        "level": 3,
+                        "title": "Volume S3 Credentials",
+                        "status": "ok",
+                        "message": f"Connected to S3 volume at {cfg.volume.endpoint_url}.",
+                        "details": health,
+                    }
+                )
+            else:
+                steps.append(
+                    {
+                        "id": "s3_credentials",
+                        "level": 3,
+                        "title": "Volume S3 Credentials",
+                        "status": "error",
+                        "message": f"S3 connection failed: {health.get('error', 'Unknown error')}",
+                        "details": health,
+                    }
+                )
+
+        # --- Level 4: Serverless Endpoint ---
+        endpoint_ok = False
+        if not api_key_ok or not volume_ok:
+            steps.append(
+                {
+                    "id": "serverless_endpoint",
+                    "level": 4,
+                    "title": "Serverless GPU Endpoint",
+                    "status": "blocked",
+                    "message": "Complete API key and Network Volume setup first.",
+                    "details": {},
+                }
+            )
+        elif not cfg.runpod.endpoint_id:
+            steps.append(
+                {
+                    "id": "serverless_endpoint",
+                    "level": 4,
+                    "title": "Serverless GPU Endpoint",
+                    "status": "missing",
+                    "message": "No RunPod Serverless endpoint is configured yet.",
+                    "details": {},
+                }
+            )
+        else:
+            ep_match: dict[str, Any] | None = None
+            try:
+                all_eps = await control.list_endpoints()
+                for ep in all_eps:
+                    if ep["id"] == cfg.runpod.endpoint_id:
+                        ep_match = ep
+                        break
+            except Exception as exc:
+                logger.debug("Could not list endpoints via control API: %s", exc)
+
+            try:
+                ep_health = await runpod.health()
+                vol_warning = None
+                if (
+                    ep_match is not None
+                    and cfg.volume.volume_id
+                    and ep_match.get("network_volume_id")
+                    and ep_match["network_volume_id"] != cfg.volume.volume_id
+                ):
+                    vol_warning = (
+                        f"Endpoint mounts volume '{ep_match['network_volume_id']}' "
+                        f"instead of configured volume '{cfg.volume.volume_id}'."
+                    )
+                endpoint_ok = True
+                steps.append(
+                    {
+                        "id": "serverless_endpoint",
+                        "level": 4,
+                        "title": "Serverless GPU Endpoint",
+                        "status": "ok",
+                        "message": (
+                            f"Serverless endpoint '{ep_match['name'] if ep_match else cfg.runpod.endpoint_id}' is reachable."
+                            + (f" Warning: {vol_warning}" if vol_warning else "")
+                        ),
+                        "details": {
+                            "endpoint": ep_match,
+                            "health": ep_health,
+                            "volume_warning": vol_warning,
+                        },
+                    }
+                )
+            except Exception as exc:
+                steps.append(
+                    {
+                        "id": "serverless_endpoint",
+                        "level": 4,
+                        "title": "Serverless GPU Endpoint",
+                        "status": "error",
+                        "message": f"Serverless endpoint '{cfg.runpod.endpoint_id}' check failed: {exc}",
+                        "details": {"endpoint": ep_match},
+                    }
+                )
+
+        # --- Level 5: Worker Node Schema Sync ---
+        meta_ok = False
+        if not s3_ok or not endpoint_ok:
+            steps.append(
+                {
+                    "id": "metadata_sync",
+                    "level": 5,
+                    "title": "Node Schema & Metadata Sync",
+                    "status": "blocked",
+                    "message": "Configure S3 storage and Serverless endpoint first.",
+                    "details": {},
+                }
+            )
+        elif metadata.has_remote_snapshot():
+            meta_ok = True
+            manifest = metadata.get_manifest() or {}
+            steps.append(
+                {
+                    "id": "metadata_sync",
+                    "level": 5,
+                    "title": "Node Schema & Metadata Sync",
+                    "status": "ok",
+                    "message": f"Synced {manifest.get('node_count', 'remote')} node definitions.",
+                    "details": {"manifest": manifest},
+                }
+            )
+        else:
+            # Check if _meta/object_info.json already exists on volume for zero-GPU sync
+            meta_prefix = cfg.volume.meta_prefix
+            meta_key = f"{meta_prefix}/object_info.json" if meta_prefix else "object_info.json"
+            volume_has_meta = False
+            try:
+                volume_has_meta = await storage.exists(meta_key)
+            except Exception:
+                volume_has_meta = False
+
+            steps.append(
+                {
+                    "id": "metadata_sync",
+                    "level": 5,
+                    "title": "Node Schema & Metadata Sync",
+                    "status": "missing",
+                    "message": (
+                        "Remote node metadata exists on your volume — click Sync (0 GPU cost)."
+                        if volume_has_meta
+                        else "Run a one-time Introspection job to load your worker's nodes and custom extensions."
+                    ),
+                    "details": {"volume_has_meta": volume_has_meta},
+                }
+            )
+
+        ready = all(s["status"] == "ok" for s in steps)
+        first_incomplete = next((s["id"] for s in steps if s["status"] != "ok"), None)
+        completed_count = sum(1 for s in steps if s["status"] == "ok")
+
+        return {
+            "ready": ready,
+            "current_step": first_incomplete,
+            "completed_count": completed_count,
+            "total_steps": len(steps),
+            "steps": steps,
+            "config": self._safe_config_summary(),
+        }
+
+    # --- Dynamic Option Loaders (RunPod API v2 live catalog) ---
+
+    async def get_volume_options(self) -> dict[str, Any]:
+        control = self._get_control()
+        cfg = self._get_config()
+        datacenters = await control.list_datacenters()
+        volumes = await control.list_network_volumes()
+        return {
+            "datacenters": datacenters,
+            "existing_volumes": volumes,
+            "suggested_name": cfg.volume.volume_name or "comfyui-models",
+            "default_size_gb": 50,
+            "min_size_gb": 10,
+            "max_size_gb": 4000,
+        }
+
+    async def get_endpoint_options(self) -> dict[str, Any]:
+        control = self._get_control()
+        cfg = self._get_config()
+        gpus = await control.list_gpus()
+        datacenters = await control.list_datacenters()
+        endpoints = await control.list_endpoints()
+
+        vol_dc = cfg.volume.region.upper() if cfg.volume.region else ""
+        gpu_pools = build_serverless_gpu_pools(gpus, volume_data_center=vol_dc)
+
+        # Keep filtered Serverless-eligible individual GPUs for backwards compatibility / details
+        enriched_gpus = []
+        for gpu in gpus:
+            if not gpu.get("serverless_eligible"):
+                continue
+            dc_map = gpu.get("dc_availability") or {}
+            dc_avail = dc_map.get(vol_dc, "NONE") if vol_dc else gpu.get("availability", "NONE")
+            in_vol_dc = dc_avail != "NONE"
+            enriched_gpus.append(
+                {
+                    **gpu,
+                    "volume_dc_availability": dc_avail,
+                    "available_in_volume_dc": in_vol_dc,
+                }
+            )
+
+        return {
+            "gpu_pools": gpu_pools,
+            "gpus": enriched_gpus,
+            "datacenters": datacenters,
+            "existing_endpoints": endpoints,
+            "volume_id": cfg.volume.volume_id,
+            "volume_data_center": vol_dc,
+            "default_worker_image": cfg.runpod.default_worker_image,
+            "defaults": {
+                "name": "comfyui-remote-worker",
+                "min_workers": 0,
+                "max_workers": 1,
+                "idle_timeout": 120,
+                "execution_timeout": 600,
+                "container_disk_gb": 20,
+                "gpu_count": 1,
+                "flashboot_options": ["OFF", "FLASHBOOT", "PRIORITY_FLASHBOOT"],
+            },
+        }
+
+    # --- Step Action Handlers ---
+
+    async def apply_api_key(self, api_key: str) -> dict[str, Any]:
+        key = api_key.strip()
+        if not key:
+            raise ValueError("RunPod API key cannot be empty.")
+        control = self._get_control()
+        await control.validate_api_key(key)
+        cfg = self._get_config()
+        persist_env_updates(cfg.server.env_file_path, {"RUNPOD_API_KEY": key})
+        await self._on_reconfigure({"runpod": {"api_key": key}})
+        return await self.evaluate_status()
+
+    async def apply_volume(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "select").lower()
+        control = self._get_control()
+        cfg = self._get_config()
+
+        if action == "create":
+            name = str(body.get("name") or "").strip()
+            data_center = str(body.get("data_center") or body.get("dataCenter") or "").strip()
+            volume_type = str(body.get("type") or "").strip() or None
+            try:
+                size = int(body.get("size", 50))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Volume size must be an integer (in GB).") from exc
+            if not name:
+                raise ValueError("Volume name is required.")
+            if not data_center:
+                raise ValueError("Datacenter is required.")
+            if size < 10:
+                raise ValueError("Volume size must be at least 10 GB.")
+
+            vol = await control.create_network_volume(
+                name=name, size=size, data_center=data_center, volume_type=volume_type
+            )
+        elif action == "select":
+            vol_id = str(body.get("volume_id") or "").strip()
+            if not vol_id:
+                raise ValueError("volume_id is required when selecting an existing volume.")
+            volumes = await control.list_network_volumes()
+            vol = next((v for v in volumes if v["id"] == vol_id), None)
+            if vol is None:
+                raise ValueError(f"Network volume '{vol_id}' was not found on your RunPod account.")
+        else:
+            raise ValueError(f"Unsupported volume action: {action!r}")
+
+        region = vol["data_center"].lower() if vol.get("data_center") else cfg.volume.region
+        s3_url = f"https://s3api-{region}.runpod.io" if region else ""
+        persist_env_updates(
+            cfg.server.env_file_path,
+            {
+                "RUNPOD_VOLUME_ID": vol["id"],
+                "RUNPOD_VOLUME_NAME": vol["name"],
+                "RUNPOD_VOLUME_REGION": region,
+            },
+        )
+        await self._on_reconfigure(
+            {
+                "volume": {
+                    "volume_id": vol["id"],
+                    "volume_name": vol["name"],
+                    "region": region,
+                    "endpoint_url": s3_url,
+                }
+            }
+        )
+        status = await self.evaluate_status()
+        return {"volume": vol, **status}
+
+    async def apply_s3_keys(self, body: dict[str, Any]) -> dict[str, Any]:
+        access_key = str(body.get("access_key") or "").strip()
+        secret_key = str(body.get("secret_key") or "").strip()
+        endpoint_override = str(body.get("endpoint_url") or "").strip()
+        if not access_key or not secret_key:
+            raise ValueError("Both S3 Access Key and S3 Secret Key are required.")
+
+        cfg = self._get_config()
+        test_vol_cfg = VolumeS3Config(
+            access_key=access_key,
+            secret_key=secret_key,
+            volume_id=cfg.volume.volume_id,
+            volume_name=cfg.volume.volume_name,
+            region=cfg.volume.region,
+            endpoint_url=endpoint_override or cfg.volume.endpoint_url,
+        )
+        probe_storage = self._storage_probe_factory(test_vol_cfg)
+        health = await probe_storage.health_check()
+        if not health.get("ok"):
+            raise RuntimeError(
+                f"S3 credentials failed verification against {test_vol_cfg.endpoint_url}/{test_vol_cfg.volume_id}: "
+                f"{health.get('error', 'unknown error')}"
+            )
+
+        env_updates = {
+            "RUNPOD_S3_ACCESS_KEY": access_key,
+            "RUNPOD_S3_SECRET_KEY": secret_key,
+        }
+        vol_updates: dict[str, Any] = {
+            "access_key": access_key,
+            "secret_key": secret_key,
+        }
+        if endpoint_override:
+            env_updates["RUNPOD_S3_ENDPOINT_URL"] = endpoint_override
+            vol_updates["endpoint_url"] = endpoint_override
+
+        persist_env_updates(cfg.server.env_file_path, env_updates)
+        await self._on_reconfigure({"volume": vol_updates})
+        return await self.evaluate_status()
+
+    async def apply_endpoint(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "select").lower()
+        control = self._get_control()
+        cfg = self._get_config()
+
+        if action == "create":
+            name = str(body.get("name") or "comfyui-remote-worker").strip()
+            image = str(body.get("image") or "").strip()
+            gpu_pools = body.get("gpu_pools") or []
+            if isinstance(gpu_pools, str):
+                gpu_pools = [gpu_pools]
+            gpu_pools = [str(p).strip() for p in gpu_pools if str(p).strip()]
+            if not image:
+                raise ValueError("Worker Docker image is required (e.g. youruser/comfyui-remote-worker:latest).")
+            if not gpu_pools:
+                raise ValueError("Select at least one GPU pool.")
+
+            dcs = body.get("data_center_ids")
+            if dcs is None and cfg.volume.region:
+                dcs = [cfg.volume.region.upper()]
+
+            ep = await control.create_endpoint(
+                name=name,
+                image=image,
+                gpu_pools=gpu_pools,
+                network_volume_id=str(body.get("network_volume_id") or cfg.volume.volume_id or "") or None,
+                data_center_ids=dcs,
+                min_workers=int(body.get("min_workers", 0)),
+                max_workers=int(body.get("max_workers", 1)),
+                idle_timeout=int(body.get("idle_timeout", 120)),
+                execution_timeout=int(body.get("execution_timeout", 600)),
+                container_disk_gb=int(body.get("container_disk_gb", 20)),
+                gpu_count=int(body.get("gpu_count", 1)),
+                flashboot=str(body.get("flashboot") or "").strip() or None,
+            )
+            env_updates = {
+                "RUNPOD_ENDPOINT_ID": ep["id"],
+                "RUNPOD_WORKER_IMAGE": image,
+            }
+            rp_updates = {"endpoint_id": ep["id"], "default_worker_image": image}
+        elif action == "select":
+            ep_id = str(body.get("endpoint_id") or "").strip()
+            if not ep_id:
+                raise ValueError("endpoint_id is required.")
+            ep = {"id": ep_id}
+            env_updates = {"RUNPOD_ENDPOINT_ID": ep_id}
+            rp_updates = {"endpoint_id": ep_id}
+        else:
+            raise ValueError(f"Unsupported endpoint action: {action!r}")
+
+        persist_env_updates(cfg.server.env_file_path, env_updates)
+        await self._on_reconfigure({"runpod": rp_updates})
+        status = await self.evaluate_status()
+        return {"endpoint": ep, **status}
+
+    async def apply_introspect(self, body: dict[str, Any]) -> dict[str, Any]:
+        action = str(body.get("action") or "sync").lower()
+        metadata = self._get_metadata()
+        if action == "introspect":
+            timeout = float(body.get("timeout", 180.0))
+            result = await metadata.trigger_remote_introspect(timeout_seconds=timeout)
+        elif action == "sync":
+            result = await metadata.sync_from_volume(force=True)
+        else:
+            raise ValueError(f"Unsupported metadata action: {action!r}")
+
+        if self._on_soft_reboot is not None:
+            await self._on_soft_reboot()
+
+        status = await self.evaluate_status()
+        return {"sync_result": result, **status}
+
+    # --- Route registration ---
+
+    def add_routes(self, routes: web.RouteTableDef) -> None:
+        @routes.get("/remote/setup/status")
+        async def setup_status(request: web.Request) -> web.Response:
+            return web.json_response(await self.evaluate_status())
+
+        @routes.get("/remote/setup/options/volumes")
+        async def volume_options(request: web.Request) -> web.Response:
+            try:
+                return web.json_response(await self.get_volume_options())
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+
+        @routes.get("/remote/setup/options/endpoints")
+        async def endpoint_options(request: web.Request) -> web.Response:
+            try:
+                return web.json_response(await self.get_endpoint_options())
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+
+        @routes.post("/remote/setup/step/api_key")
+        async def step_api_key(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+                res = await self.apply_api_key(str(body.get("api_key") or ""))
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=401)
+
+        @routes.post("/remote/setup/step/volume")
+        async def step_volume(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+                res = await self.apply_volume(body)
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+
+        @routes.post("/remote/setup/step/s3_keys")
+        async def step_s3_keys(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+                res = await self.apply_s3_keys(body)
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RuntimeError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+
+        @routes.post("/remote/setup/step/endpoint")
+        async def step_endpoint(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+                res = await self.apply_endpoint(body)
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+
+        @routes.post("/remote/setup/step/introspect")
+        async def step_introspect(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            try:
+                res = await self.apply_introspect(body if isinstance(body, dict) else {})
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except Exception as exc:
+                return web.json_response({"error": str(exc)}, status=502)

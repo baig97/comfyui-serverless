@@ -1,0 +1,135 @@
+"""Tests for MetadataSyncService: S3 model discovery, object_info patching, and extension bundle security."""
+
+from __future__ import annotations
+
+import json
+import tarfile
+from io import BytesIO
+from pathlib import Path
+
+from comfyui_remote.config import RemoteConfig, ServerConfig, VolumeS3Config
+from comfyui_remote.metadata_sync import MetadataSyncService
+from comfyui_remote.storage import LocalVolumeStorage
+from tests.conftest import make_png_bytes, seed_sample_volume
+
+
+def _make_tar_gz(files: dict[str, bytes]) -> bytes:
+    buf = BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            tar.addfile(info, BytesIO(content))
+    return buf.getvalue()
+
+
+async def test_live_model_discovery_and_legacy_mapping(tmp_path: Path) -> None:
+    vol_dir = tmp_path / "volume"
+    seed_sample_volume(vol_dir)
+
+    cfg = RemoteConfig(
+        volume=VolumeS3Config(local_volume_root=str(vol_dir)),
+        server=ServerConfig(data_dir=tmp_path / "data"),
+    )
+    cfg.server.ensure_directories()
+    storage = LocalVolumeStorage(vol_dir)
+    meta = MetadataSyncService(cfg, storage)
+
+    ckpts = await meta.get_model_filenames("checkpoints")
+    assert ckpts == ["flux1-dev.safetensors", "sdxl/juggernaut_v9.safetensors"]
+
+    # Legacy alias 'unet' -> 'diffusion_models', 'clip' -> 'text_encoders'
+    assert await meta.get_model_filenames("unet") == ["flux_unet.gguf"]
+    assert await meta.get_model_filenames("diffusion_models") == ["flux_unet.gguf"]
+    assert await meta.get_model_filenames("clip") == ["t5xxl_fp8.safetensors"]
+    assert await meta.get_embeddings() == ["bad_hands"]
+
+
+async def test_object_info_patching_v1_v3_and_custom_overrides(tmp_path: Path) -> None:
+    vol_dir = tmp_path / "volume"
+    seed_sample_volume(vol_dir)
+
+    # Seed an input image on the remote volume
+    (vol_dir / "input").mkdir(parents=True, exist_ok=True)
+    (vol_dir / "input" / "hero.png").write_bytes(make_png_bytes())
+
+    # Seed _meta/object_info.json containing both V1 and V3 node schemas + custom node
+    meta_dir = vol_dir / "_meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    remote_object_info = {
+        "CheckpointLoaderSimple": {
+            "input": {"required": {"ckpt_name": [["stale.safetensors"], {}]}},
+            "output": ["MODEL", "CLIP", "VAE"],
+        },
+        "LoraLoader": {
+            "input": {"required": {"lora_name": ["COMBO", {"options": ["old_lora.safetensors"]}]}},
+            "output": ["MODEL", "CLIP"],
+        },
+        "VAELoader": {
+            "input": {"required": {"vae_name": [["pixel_space", "taesd", "old_vae.safetensors"], {}]}},
+            "output": ["VAE"],
+        },
+        "LoadImage": {
+            "input": {"required": {"image": [["stale_img.png"], {"image_upload": True}]}},
+            "output": ["IMAGE", "MASK"],
+        },
+        "CustomWeightNode": {
+            "input": {"required": {"custom_lora": [["none"], {}]}},
+            "output": ["MODEL"],
+        },
+    }
+    (meta_dir / "object_info.json").write_text(json.dumps(remote_object_info), encoding="utf-8")
+    (meta_dir / "manifest.json").write_text(
+        json.dumps({"schema_version": 1, "node_count": 5}), encoding="utf-8"
+    )
+
+    # Seed extensions.tar.gz containing one valid extension and one path-traversal attack
+    tar_bytes = _make_tar_gz(
+        {
+            "extensions/my_pack/widget.js": b"console.log('ok');",
+            "../../evil.js": b"alert('pwn');",
+            "/etc/passwd": b"root:x:0:0",
+        }
+    )
+    (meta_dir / "extensions.tar.gz").write_bytes(tar_bytes)
+
+    cfg = RemoteConfig(
+        volume=VolumeS3Config(local_volume_root=str(vol_dir)),
+        server=ServerConfig(
+            data_dir=tmp_path / "data",
+            model_input_overrides={"CustomWeightNode.custom_lora": "loras"},
+        ),
+    )
+    cfg.server.ensure_directories()
+    meta = MetadataSyncService(cfg, LocalVolumeStorage(vol_dir))
+    sync_summary = await meta.sync_from_volume(force=True)
+
+    assert "object_info" in sync_summary["synced_meta_files"]
+    assert "extensions.tar.gz" in sync_summary["synced_meta_files"]
+    assert meta.has_remote_snapshot() is True
+
+    # Verify traversal files were NOT extracted
+    assert not (tmp_path / "evil.js").exists()
+    valid_ext = meta.resolve_bundled_extension_file("my_pack/widget.js")
+    assert valid_ext is not None and valid_ext.read_bytes() == b"console.log('ok');"
+    assert meta.resolve_bundled_extension_file("../evil.js") is None
+    assert "/extensions/my_pack/widget.js" in meta.get_extensions_list()
+
+    # Verify live S3 lists patched into V1, V3, VAELoader (preserving built-ins), LoadImage, and custom overrides
+    patched = await meta.get_object_info()
+    assert patched["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0] == [
+        "flux1-dev.safetensors",
+        "sdxl/juggernaut_v9.safetensors",
+    ]
+    assert patched["LoraLoader"]["input"]["required"]["lora_name"][1]["options"] == [
+        "detail_tweaker.safetensors"
+    ]
+    assert patched["VAELoader"]["input"]["required"]["vae_name"][0] == [
+        "pixel_space",
+        "taesd",
+        "sdxl_vae.safetensors",
+    ]
+    assert patched["LoadImage"]["input"]["required"]["image"][0] == ["hero.png"]
+    assert patched["CustomWeightNode"]["input"]["required"]["custom_lora"][0] == [
+        "detail_tweaker.safetensors"
+    ]

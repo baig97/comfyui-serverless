@@ -1,0 +1,1022 @@
+/**
+ * ComfyUI Remote — Native Setup Wizard & Corner Status Indicator
+ *
+ * Loaded automatically via `/extensions/comfyui_remote/setup_wizard.js`.
+ * - Checks `/api/remote/setup/status` on startup.
+ * - If all checks pass: shows NO modal, only a subtle green status pill in the
+ *   bottom-right corner (`RunPod Ready`).
+ * - If any step is missing/invalid: opens a guided step-by-step setup wizard
+ *   with live RunPod API v2 catalog options (datacenters, volume tiers, GPUs,
+ *   existing volumes/endpoints — zero hardcoded lists).
+ */
+
+import { app } from "../../scripts/app.js";
+
+const STYLE_ID = "comfyui-remote-setup-styles";
+
+function injectStyles() {
+  if (document.getElementById(STYLE_ID)) return;
+  const style = document.createElement("style");
+  style.id = STYLE_ID;
+  style.textContent = `
+    #comfyui-remote-pill {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 9990;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 13px;
+      border-radius: 999px;
+      background: rgba(24, 24, 28, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f0f2f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(8px);
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    #comfyui-remote-pill:hover {
+      transform: translateY(-1px);
+      border-color: rgba(255, 255, 255, 0.3);
+    }
+    .cr-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .cr-dot-ok { background: #22c55e; box-shadow: 0 0 8px rgba(34, 197, 94, 0.7); }
+    .cr-dot-warn { background: #f59e0b; box-shadow: 0 0 8px rgba(245, 158, 11, 0.7); }
+    .cr-dot-err { background: #ef4444; box-shadow: 0 0 8px rgba(239, 68, 68, 0.7); }
+
+    #comfyui-remote-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 10000;
+      background: rgba(10, 11, 14, 0.72);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #comfyui-remote-modal {
+      width: 100%;
+      max-width: 640px;
+      max-height: 90vh;
+      overflow-y: auto;
+      background: #1b1d23;
+      color: #f1f5f9;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 14px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+    }
+    .cr-header {
+      padding: 18px 22px 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .cr-header h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .cr-header-sub {
+      font-size: 12px;
+      color: #94a3b8;
+      margin-top: 3px;
+    }
+    .cr-close {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      font-size: 20px;
+      cursor: pointer;
+      padding: 2px 8px;
+      border-radius: 6px;
+    }
+    .cr-close:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+    .cr-stepper {
+      display: flex;
+      gap: 6px;
+      padding: 12px 22px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      flex-wrap: wrap;
+    }
+    .cr-step-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #94a3b8;
+      cursor: pointer;
+    }
+    .cr-step-chip.active {
+      background: rgba(59, 130, 246, 0.18);
+      border-color: rgba(96, 165, 250, 0.65);
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+    .cr-step-chip.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.35); }
+    .cr-step-chip.error { color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+    .cr-step-chip.blocked { opacity: 0.55; cursor: not-allowed; }
+    .cr-body {
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .cr-alert {
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      line-height: 1.45;
+    }
+    .cr-alert-info { background: rgba(59, 130, 246, 0.14); border: 1px solid rgba(96, 165, 250, 0.35); color: #dbeafe; }
+    .cr-alert-warn { background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.4); color: #fef3c7; }
+    .cr-alert-err { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.45); color: #fecaca; }
+    .cr-alert-ok { background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.4); color: #dcfce7; }
+
+    .cr-tabs {
+      display: flex;
+      gap: 8px;
+    }
+    .cr-tab {
+      flex: 1;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #cbd5e1;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .cr-tab.active {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: #60a5fa;
+      color: #fff;
+    }
+    .cr-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .cr-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .cr-field label {
+      font-size: 12px;
+      color: #cbd5e1;
+      font-weight: 500;
+    }
+    .cr-field input, .cr-field select {
+      background: #111318;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 8px;
+      color: #f8fafc;
+      padding: 8px 10px;
+      font-size: 13px;
+      outline: none;
+    }
+    .cr-field input:focus, .cr-field select:focus {
+      border-color: #60a5fa;
+    }
+    .cr-hint {
+      font-size: 11.5px;
+      color: #94a3b8;
+    }
+    .cr-hint a { color: #60a5fa; text-decoration: none; }
+    .cr-hint a:hover { text-decoration: underline; }
+    .cr-footer {
+      padding: 14px 22px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .cr-btn {
+      padding: 8px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.06);
+      color: #f1f5f9;
+    }
+    .cr-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.12); }
+    .cr-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .cr-btn-primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #fff;
+    }
+    .cr-btn-primary:hover:not(:disabled) { background: #1d4ed8; }
+    .cr-kv {
+      display: grid;
+      grid-template-columns: 140px 1fr;
+      gap: 6px 12px;
+      font-size: 12.5px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+    }
+    .cr-kv-k { color: #94a3b8; }
+    .cr-kv-v { color: #f8fafc; word-break: break-all; }
+    .cr-pool-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 230px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .cr-pool-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #111318;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease;
+    }
+    .cr-pool-card:hover { border-color: rgba(96, 165, 250, 0.55); }
+    .cr-pool-card.selected {
+      background: rgba(59, 130, 246, 0.14);
+      border-color: #60a5fa;
+    }
+    .cr-pool-card.disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+    .cr-pool-card input[type="checkbox"] {
+      margin-top: 3px;
+      accent-color: #3b82f6;
+      flex-shrink: 0;
+    }
+    .cr-pool-main { flex: 1; min-width: 0; }
+    .cr-pool-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .cr-pool-gpus {
+      font-size: 11.5px;
+      color: #94a3b8;
+      margin-top: 2px;
+      line-height: 1.35;
+    }
+    .cr-pool-price {
+      text-align: right;
+      white-space: nowrap;
+      font-size: 12px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+    .cr-pool-price small {
+      display: block;
+      font-weight: 400;
+      font-size: 10.5px;
+      color: #94a3b8;
+    }
+    .cr-badge {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .cr-badge-high { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4); }
+    .cr-badge-medium { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .cr-badge-low { background: rgba(249, 115, 22, 0.18); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
+    .cr-badge-none { background: rgba(148, 163, 184, 0.14); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25); }
+    .cr-details summary {
+      font-size: 11.5px;
+      color: #94a3b8;
+      cursor: pointer;
+      user-select: none;
+      margin-top: 4px;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+async function apiJson(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  if (!res.ok) {
+    throw new Error(data.error || data.message || `Request failed (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+class RemoteSetupUI {
+  constructor() {
+    this.status = null;
+    this.activeStep = null;
+    this.modalOpen = false;
+    this.pillEl = null;
+    this.backdropEl = null;
+    this.volumeOptions = null;
+    this.endpointOptions = null;
+    this.errorMsg = "";
+    this.busy = false;
+    this.volumeTab = "create";
+    this.endpointTab = "create";
+    this.selectedPools = new Set();
+  }
+
+  async init() {
+    injectStyles();
+    this.createPill();
+    await this.refreshStatus({ autoOpenIfIncomplete: true });
+  }
+
+  createPill() {
+    if (this.pillEl) return;
+    const pill = document.createElement("button");
+    pill.id = "comfyui-remote-pill";
+    pill.type = "button";
+    pill.innerHTML = `<span class="cr-dot cr-dot-warn"></span><span>Checking RunPod…</span>`;
+    pill.addEventListener("click", () => this.openModal());
+    document.body.appendChild(pill);
+    this.pillEl = pill;
+  }
+
+  updatePill() {
+    if (!this.pillEl || !this.status) return;
+    const { ready, completed_count, total_steps } = this.status;
+    if (ready) {
+      this.pillEl.innerHTML = `<span class="cr-dot cr-dot-ok"></span><span>RunPod Ready</span>`;
+      this.pillEl.title = "ComfyUI Remote is ready. Click for status & settings.";
+    } else {
+      const hasError = (this.status.steps || []).some((s) => s.status === "error");
+      const dotCls = hasError ? "cr-dot-err" : "cr-dot-warn";
+      this.pillEl.innerHTML = `<span class="cr-dot ${dotCls}"></span><span>RunPod Setup (${completed_count}/${total_steps})</span>`;
+      this.pillEl.title = "Click to complete RunPod Serverless setup.";
+    }
+  }
+
+  async refreshStatus({ autoOpenIfIncomplete = false } = {}) {
+    try {
+      this.status = await apiJson("/api/remote/setup/status");
+      this.updatePill();
+      if (!this.status.ready) {
+        this.activeStep = this.status.current_step || this.status.steps[0]?.id;
+        if (autoOpenIfIncomplete && !this.modalOpen) {
+          await this.openModal();
+        }
+      } else if (this.modalOpen && this.activeStep !== "__overview__") {
+        // Setup just finished cleanly!
+        this.closeModal();
+      }
+    } catch (err) {
+      if (this.pillEl) {
+        this.pillEl.innerHTML = `<span class="cr-dot cr-dot-err"></span><span>RunPod Status Error</span>`;
+      }
+    }
+  }
+
+  async openModal(stepOverride = null) {
+    this.errorMsg = "";
+    if (!this.status) {
+      await this.refreshStatus({ autoOpenIfIncomplete: false });
+    }
+    if (stepOverride) {
+      this.activeStep = stepOverride;
+    } else if (this.status?.ready) {
+      this.activeStep = "__overview__";
+    } else {
+      this.activeStep = this.status?.current_step || "runpod_api_key";
+    }
+    this.modalOpen = true;
+    await this.ensureStepOptions(this.activeStep);
+    this.renderModal();
+  }
+
+  closeModal() {
+    this.modalOpen = false;
+    if (this.backdropEl) {
+      this.backdropEl.remove();
+      this.backdropEl = null;
+    }
+  }
+
+  async ensureStepOptions(stepId) {
+    this.errorMsg = "";
+    if (stepId === "network_volume") {
+      try {
+        this.volumeOptions = await apiJson("/api/remote/setup/options/volumes");
+        const step = this.findStep("network_volume");
+        const hasSuggested = Boolean(step?.details?.suggested_volume);
+        const hasExisting = (this.volumeOptions.existing_volumes || []).length > 0;
+        const missingNamed = Boolean(step?.details?.requested_name);
+        this.volumeTab = hasSuggested ? "select" : missingNamed || !hasExisting ? "create" : "select";
+      } catch (err) {
+        this.volumeOptions = null;
+        this.errorMsg = err.message;
+      }
+    } else if (stepId === "serverless_endpoint") {
+      try {
+        this.endpointOptions = await apiJson("/api/remote/setup/options/endpoints");
+        const hasExisting = (this.endpointOptions.existing_endpoints || []).length > 0;
+        this.endpointTab = hasExisting ? "select" : "create";
+        // Pre-select the best compatible pool in the volume's datacenter (preferring HIGH stock 24GB like ADA_24)
+        const compatible = (this.endpointOptions.gpu_pools || []).filter((p) => p.available_in_volume_dc);
+        if (this.selectedPools.size === 0 && compatible.length > 0) {
+          const preferred =
+            compatible.find((p) => p.pool === "ADA_24" && p.volume_dc_availability === "HIGH") ||
+            compatible.find((p) => p.volume_dc_availability === "HIGH") ||
+            compatible[0];
+          this.selectedPools.add(preferred.pool);
+        }
+      } catch (err) {
+        this.endpointOptions = null;
+        this.errorMsg = err.message;
+      }
+    }
+  }
+
+  findStep(id) {
+    return (this.status?.steps || []).find((s) => s.id === id) || null;
+  }
+
+  renderModal() {
+    if (!this.modalOpen) return;
+    if (!this.backdropEl) {
+      this.backdropEl = document.createElement("div");
+      this.backdropEl.id = "comfyui-remote-backdrop";
+      document.body.appendChild(this.backdropEl);
+    }
+
+    const ready = Boolean(this.status?.ready);
+    const title = this.activeStep === "__overview__" ? "ComfyUI Remote Status" : "ComfyUI Remote Setup";
+    const subtitle = ready
+      ? "All RunPod Serverless checks passed — ready to execute workflows."
+      : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
+
+    const chipsHtml = (this.status?.steps || [])
+      .map((s) => {
+        const isActive = this.activeStep === s.id;
+        const icon = s.status === "ok" ? "✓" : s.status === "error" ? "!" : s.level;
+        const cls = ["cr-step-chip", s.status, isActive ? "active" : ""].filter(Boolean).join(" ");
+        return `<button type="button" class="${cls}" data-step="${s.id}" ${s.status === "blocked" ? "disabled" : ""}><span>${icon}</span><span>${s.title}</span></button>`;
+      })
+      .join("");
+
+    this.backdropEl.innerHTML = `
+      <div id="comfyui-remote-modal" role="dialog" aria-modal="true">
+        <div class="cr-header">
+          <div>
+            <h2>${title}</h2>
+            <div class="cr-header-sub">${subtitle}</div>
+          </div>
+          <button type="button" class="cr-close" id="cr-close-btn" title="Close">&times;</button>
+        </div>
+        <div class="cr-stepper">${chipsHtml}</div>
+        <div class="cr-body" id="cr-body"></div>
+        <div class="cr-footer" id="cr-footer"></div>
+      </div>
+    `;
+
+    this.backdropEl.querySelector("#cr-close-btn")?.addEventListener("click", () => this.closeModal());
+    this.backdropEl.querySelectorAll(".cr-step-chip").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-step");
+        if (!id || btn.disabled) return;
+        this.activeStep = id;
+        await this.ensureStepOptions(id);
+        this.renderModal();
+      });
+    });
+
+    const body = this.backdropEl.querySelector("#cr-body");
+    const footer = this.backdropEl.querySelector("#cr-footer");
+    if (this.activeStep === "__overview__") {
+      this.renderOverview(body, footer);
+    } else if (this.activeStep === "runpod_api_key") {
+      this.renderApiKeyStep(body, footer);
+    } else if (this.activeStep === "network_volume") {
+      this.renderVolumeStep(body, footer);
+    } else if (this.activeStep === "s3_credentials") {
+      this.renderS3Step(body, footer);
+    } else if (this.activeStep === "serverless_endpoint") {
+      this.renderEndpointStep(body, footer);
+    } else if (this.activeStep === "metadata_sync") {
+      this.renderMetadataStep(body, footer);
+    }
+  }
+
+  renderErrorBanner(container) {
+    if (!this.errorMsg) return;
+    const div = document.createElement("div");
+    div.className = "cr-alert cr-alert-err";
+    div.textContent = this.errorMsg;
+    container.prepend(div);
+  }
+
+  renderOverview(body, footer) {
+    const cfg = this.status?.config || {};
+    body.innerHTML = `
+      <div class="cr-alert cr-alert-ok">ComfyUI Remote is connected and ready to run workflows on RunPod Serverless.</div>
+      <div class="cr-kv">
+        <div class="cr-kv-k">API Key</div><div class="cr-kv-v">${cfg.api_key_masked || "Configured"}</div>
+        <div class="cr-kv-k">Network Volume</div><div class="cr-kv-v">${cfg.volume_name || cfg.volume_id || "Local"} (${cfg.volume_region || "local"})</div>
+        <div class="cr-kv-k">S3 Endpoint</div><div class="cr-kv-v">${cfg.local_volume_mode ? "Local volume mode" : cfg.s3_endpoint_url || "—"}</div>
+        <div class="cr-kv-k">Serverless Endpoint</div><div class="cr-kv-v">${cfg.endpoint_id || "—"}</div>
+        <div class="cr-kv-k">Config File</div><div class="cr-kv-v">${cfg.env_file || ".env"}</div>
+      </div>
+    `;
+    this.renderErrorBanner(body);
+    footer.innerHTML = `
+      <div style="display:flex; gap:8px;">
+        <button type="button" class="cr-btn" id="cr-btn-sync">Sync Volume (0 GPU)</button>
+        <button type="button" class="cr-btn" id="cr-btn-recheck">Re-check All</button>
+      </div>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-btn-done">Close</button>
+    `;
+    footer.querySelector("#cr-btn-done").addEventListener("click", () => this.closeModal());
+    footer.querySelector("#cr-btn-recheck").addEventListener("click", async () => {
+      await this.refreshStatus({ autoOpenIfIncomplete: false });
+      this.renderModal();
+    });
+    footer.querySelector("#cr-btn-sync").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      e.target.textContent = "Syncing…";
+      try {
+        await apiJson("/api/remote/sync", { method: "POST" });
+        await this.refreshStatus({ autoOpenIfIncomplete: false });
+        this.renderModal();
+      } catch (err) {
+        this.errorMsg = err.message;
+        this.renderModal();
+      }
+    });
+  }
+
+  renderApiKeyStep(body, footer) {
+    const step = this.findStep("runpod_api_key");
+    const cfg = this.status?.config || {};
+    body.innerHTML = `
+      <div class="cr-alert ${step?.status === "error" ? "cr-alert-err" : "cr-alert-info"}">
+        ${step?.message || "Enter your RunPod API key to connect and discover your volumes and GPUs."}
+      </div>
+      <div class="cr-field">
+        <label for="cr-api-key">RunPod API Key</label>
+        <input id="cr-api-key" type="password" placeholder="${cfg.has_api_key ? cfg.api_key_masked + " (enter new key to replace)" : "rpa_..."}" autocomplete="off" />
+        <div class="cr-hint">Create a key in <a href="https://www.runpod.io/console/user/settings" target="_blank" rel="noreferrer">RunPod Console → Settings → API Keys</a>. Saved locally with 0600 permissions.</div>
+      </div>
+    `;
+    this.renderErrorBanner(body);
+    footer.innerHTML = `
+      <span class="cr-hint">Saved to ${cfg.env_file || ".env"}</span>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-save-key" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? "Verifying…" : "Verify & Continue"}
+      </button>
+    `;
+    footer.querySelector("#cr-save-key").addEventListener("click", async () => {
+      const val = body.querySelector("#cr-api-key").value.trim();
+      await this.submitStep("/api/remote/setup/step/api_key", { api_key: val });
+    });
+  }
+
+  renderVolumeStep(body, footer) {
+    const step = this.findStep("network_volume");
+    const opts = this.volumeOptions || { datacenters: [], existing_volumes: [], suggested_name: "comfyui-models", default_size_gb: 50 };
+    const dcs = opts.datacenters || [];
+    const vols = opts.existing_volumes || [];
+
+    const tabsHtml = `
+      <div class="cr-tabs">
+        <button type="button" class="cr-tab ${this.volumeTab === "create" ? "active" : ""}" data-tab="create">Create New Network Volume</button>
+        <button type="button" class="cr-tab ${this.volumeTab === "select" ? "active" : ""}" data-tab="select">Select Existing (${vols.length})</button>
+      </div>
+    `;
+
+    let formHtml = "";
+    if (this.volumeTab === "select") {
+      const suggestedId = step?.details?.suggested_volume?.id || this.status?.config?.volume_id || "";
+      const volOpts = vols.length
+        ? vols
+            .map(
+              (v) =>
+                `<option value="${v.id}" ${v.id === suggestedId ? "selected" : ""}>${v.name} — ${v.size} GB (${v.data_center}, ${v.type}) [${v.id}]</option>`
+            )
+            .join("")
+        : `<option value="">No existing network volumes found</option>`;
+      formHtml = `
+        <div class="cr-field">
+          <label for="cr-vol-select">Existing Network Volume</label>
+          <select id="cr-vol-select">${volOpts}</select>
+        </div>
+      `;
+    } else {
+      const dcOpts = dcs.length
+        ? dcs
+            .map((dc) => {
+              const stdPrice = dc.network_volume_price?.standard_per_gb_month;
+              const priceStr = stdPrice != null ? ` · $${stdPrice}/GB/mo` : "";
+              const gpuStr = dc.available_gpu_count ? ` · ${dc.available_gpu_count} GPUs` : "";
+              const regionStr = dc.region ? ` (${dc.region})` : "";
+              return `<option value="${dc.id}">${dc.id}${regionStr}${priceStr}${gpuStr}</option>`;
+            })
+            .join("")
+        : `<option value="">No datacenters returned by RunPod API</option>`;
+
+      formHtml = `
+        <div class="cr-row">
+          <div class="cr-field">
+            <label for="cr-vol-name">Volume Name</label>
+            <input id="cr-vol-name" type="text" value="${step?.details?.requested_name || opts.suggested_name || "comfyui-models"}" />
+          </div>
+          <div class="cr-field">
+            <label for="cr-vol-size">Size (GB)</label>
+            <input id="cr-vol-size" type="number" min="${opts.min_size_gb || 10}" max="${opts.max_size_gb || 4000}" value="${opts.default_size_gb || 50}" />
+          </div>
+        </div>
+        <div class="cr-row">
+          <div class="cr-field">
+            <label for="cr-vol-dc">Datacenter (live from RunPod API)</label>
+            <select id="cr-vol-dc">${dcOpts}</select>
+          </div>
+          <div class="cr-field">
+            <label for="cr-vol-type">Storage Tier</label>
+            <select id="cr-vol-type"></select>
+          </div>
+        </div>
+      `;
+    }
+
+    body.innerHTML = `
+      <div class="cr-alert cr-alert-warn">${step?.message || "Configure your persistent RunPod Network Volume."}</div>
+      ${tabsHtml}
+      ${formHtml}
+    `;
+    this.renderErrorBanner(body);
+
+    body.querySelectorAll(".cr-tab").forEach((t) => {
+      t.addEventListener("click", () => {
+        this.volumeTab = t.getAttribute("data-tab");
+        this.renderModal();
+      });
+    });
+
+    // Dynamically populate storage tiers based on the selected datacenter's API-reported types
+    const dcSel = body.querySelector("#cr-vol-dc");
+    const typeSel = body.querySelector("#cr-vol-type");
+    const syncTierOptions = () => {
+      if (!dcSel || !typeSel) return;
+      const chosen = dcs.find((d) => d.id === dcSel.value);
+      const tiers = chosen?.network_volume_types?.length ? chosen.network_volume_types : ["STANDARD"];
+      typeSel.innerHTML = tiers.map((t) => `<option value="${t}">${t}</option>`).join("");
+    };
+    if (dcSel && typeSel) {
+      syncTierOptions();
+      dcSel.addEventListener("change", syncTierOptions);
+    }
+
+    footer.innerHTML = `
+      <span class="cr-hint">Options populated live from RunPod Catalog API</span>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-save-vol" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? "Working…" : this.volumeTab === "create" ? "Create Volume & Continue" : "Attach Volume & Continue"}
+      </button>
+    `;
+    footer.querySelector("#cr-save-vol").addEventListener("click", async () => {
+      if (this.volumeTab === "create") {
+        await this.submitStep("/api/remote/setup/step/volume", {
+          action: "create",
+          name: body.querySelector("#cr-vol-name").value.trim(),
+          size: Number(body.querySelector("#cr-vol-size").value),
+          data_center: body.querySelector("#cr-vol-dc").value,
+          type: body.querySelector("#cr-vol-type").value,
+        });
+      } else {
+        await this.submitStep("/api/remote/setup/step/volume", {
+          action: "select",
+          volume_id: body.querySelector("#cr-vol-select").value,
+        });
+      }
+    });
+  }
+
+  renderS3Step(body, footer) {
+    const step = this.findStep("s3_credentials");
+    const cfg = this.status?.config || {};
+    body.innerHTML = `
+      <div class="cr-alert ${step?.status === "error" ? "cr-alert-err" : "cr-alert-info"}">
+        ${step?.message || "Enter your RunPod S3 API credentials to access your Network Volume without waking a GPU."}
+      </div>
+      <div class="cr-field">
+        <label for="cr-s3-access">RunPod S3 Access Key</label>
+        <input id="cr-s3-access" type="text" placeholder="${cfg.has_s3_keys ? cfg.s3_access_key_masked : "user_..."}" autocomplete="off" />
+      </div>
+      <div class="cr-field">
+        <label for="cr-s3-secret">RunPod S3 Secret Key</label>
+        <input id="cr-s3-secret" type="password" placeholder="rps_..." autocomplete="off" />
+        <div class="cr-hint">RunPod requires generating S3 keys in the Console: <a href="https://www.runpod.io/console/user/settings" target="_blank" rel="noreferrer">Settings → S3 API Keys</a>. Target endpoint: <code>${cfg.s3_endpoint_url}/${cfg.volume_id}</code></div>
+      </div>
+    `;
+    this.renderErrorBanner(body);
+    footer.innerHTML = `
+      <span class="cr-hint">Verified live via S3 list_objects_v2</span>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-save-s3" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? "Testing S3…" : "Verify S3 & Continue"}
+      </button>
+    `;
+    footer.querySelector("#cr-save-s3").addEventListener("click", async () => {
+      await this.submitStep("/api/remote/setup/step/s3_keys", {
+        access_key: body.querySelector("#cr-s3-access").value.trim(),
+        secret_key: body.querySelector("#cr-s3-secret").value.trim(),
+      });
+    });
+  }
+
+  renderEndpointStep(body, footer) {
+    const step = this.findStep("serverless_endpoint");
+    const opts = this.endpointOptions || { gpu_pools: [], existing_endpoints: [], defaults: {} };
+    const eps = opts.existing_endpoints || [];
+    const pools = opts.gpu_pools || [];
+    const defs = opts.defaults || {};
+    const volDc = opts.volume_data_center || "";
+
+    const compatiblePools = pools.filter((p) => p.available_in_volume_dc);
+    const unavailablePools = pools.filter((p) => !p.available_in_volume_dc);
+
+    const badgeCls = (avail) => {
+      const a = String(avail || "NONE").toUpperCase();
+      if (a === "HIGH") return "cr-badge cr-badge-high";
+      if (a === "MEDIUM") return "cr-badge cr-badge-medium";
+      if (a === "LOW") return "cr-badge cr-badge-low";
+      return "cr-badge cr-badge-none";
+    };
+
+    const formatPrice = (p) => {
+      if (p.price_per_hr == null) return "<span>—</span>";
+      const hr = `$${Number(p.price_per_hr).toFixed(2)}/hr`;
+      const sec = p.price_per_sec != null ? `<small>~$${Number(p.price_per_sec).toFixed(5)}/s</small>` : "";
+      return `${hr}${sec}`;
+    };
+
+    const tabsHtml = `
+      <div class="cr-tabs">
+        <button type="button" class="cr-tab ${this.endpointTab === "create" ? "active" : ""}" data-tab="create">Create New Endpoint</button>
+        <button type="button" class="cr-tab ${this.endpointTab === "select" ? "active" : ""}" data-tab="select">Select Existing (${eps.length})</button>
+      </div>
+    `;
+
+    let formHtml = "";
+    if (this.endpointTab === "select") {
+      const currentEp = this.status?.config?.endpoint_id || "";
+      const epOpts = eps.length
+        ? eps
+            .map(
+              (ep) =>
+                `<option value="${ep.id}" ${ep.id === currentEp ? "selected" : ""}>${ep.name} [${ep.id}]${ep.network_volume_id ? ` (vol: ${ep.network_volume_id})` : ""}</option>`
+            )
+            .join("")
+        : `<option value="">No existing Serverless endpoints found</option>`;
+      formHtml = `
+        <div class="cr-field">
+          <label for="cr-ep-select">Existing Serverless Endpoint</label>
+          <select id="cr-ep-select">${epOpts}</select>
+        </div>
+        <div class="cr-field">
+          <label for="cr-ep-manual">Or enter Endpoint ID manually</label>
+          <input id="cr-ep-manual" type="text" placeholder="Optional manual endpoint ID" value="${currentEp}" />
+        </div>
+      `;
+    } else {
+      const compatibleCards = compatiblePools.length
+        ? compatiblePools
+            .map((p) => {
+              const checked = this.selectedPools.has(p.pool);
+              const gpuList = (p.compatible_gpus || [])
+                .map((g) => `${g.name} (${g.availability})`)
+                .join(", ");
+              return `
+                <label class="cr-pool-card ${checked ? "selected" : ""}" data-pool="${p.pool}">
+                  <input type="checkbox" value="${p.pool}" ${checked ? "checked" : ""} />
+                  <div class="cr-pool-main">
+                    <div class="cr-pool-top">
+                      <span>${p.memory_gb} GB VRAM · ${p.pool}</span>
+                      <span class="${badgeCls(p.volume_dc_availability)}">${p.volume_dc_availability}</span>
+                    </div>
+                    <div class="cr-pool-gpus">${gpuList || p.all_gpus.join(", ")}</div>
+                  </div>
+                  <div class="cr-pool-price">${formatPrice(p)}</div>
+                </label>
+              `;
+            })
+            .join("")
+        : `<div class="cr-alert cr-alert-warn">No Serverless GPU pools reported available in ${volDc || "your volume datacenter"}.</div>`;
+
+      const unavailableHtml = unavailablePools.length
+        ? `
+          <details class="cr-details">
+            <summary>Unavailable in ${volDc || "volume datacenter"} (${unavailablePools.length} pools — requires a volume in another datacenter)</summary>
+            <div class="cr-pool-list" style="margin-top:6px;">
+              ${unavailablePools
+                .map(
+                  (p) => `
+                  <div class="cr-pool-card disabled">
+                    <div class="cr-pool-main">
+                      <div class="cr-pool-top">
+                        <span>${p.memory_gb} GB VRAM · ${p.pool}</span>
+                        <span class="cr-badge cr-badge-none">Not in ${volDc}</span>
+                      </div>
+                      <div class="cr-pool-gpus">${(p.all_gpus || []).join(", ")}</div>
+                    </div>
+                    <div class="cr-pool-price">${formatPrice(p)}</div>
+                  </div>
+                `
+                )
+                .join("")}
+            </div>
+          </details>
+        `
+        : "";
+
+      formHtml = `
+        <div class="cr-row">
+          <div class="cr-field">
+            <label for="cr-ep-name">Endpoint Name</label>
+            <input id="cr-ep-name" type="text" value="${defs.name || "comfyui-remote-worker"}" />
+          </div>
+          <div class="cr-field">
+            <label for="cr-ep-image">Worker Docker Image</label>
+            <input id="cr-ep-image" type="text" placeholder="youruser/comfyui-remote-worker:latest" value="${opts.default_worker_image || ""}" />
+          </div>
+        </div>
+        <div class="cr-field">
+          <label>Compatible Serverless GPU Pools in ${volDc || "RunPod"} (select 1 or more)</label>
+          <div class="cr-pool-list" id="cr-pool-list">${compatibleCards}</div>
+          <div class="cr-hint">Your Network Volume (${opts.volume_id || "—"}) is in <strong>${volDc || "—"}</strong>, so only Serverless pools stocked in ${volDc || "that datacenter"} can mount it. You are billed per active second at the hourly rate shown.</div>
+          ${unavailableHtml}
+        </div>
+        <div class="cr-row">
+          <div class="cr-field">
+            <label for="cr-ep-maxw">Max Workers (Min = 0 for $0 idle)</label>
+            <input id="cr-ep-maxw" type="number" min="1" max="20" value="${defs.max_workers || 1}" />
+          </div>
+          <div class="cr-field">
+            <label for="cr-ep-idle">Idle Timeout (seconds)</label>
+            <input id="cr-ep-idle" type="number" min="5" max="3600" value="${defs.idle_timeout || 120}" />
+          </div>
+        </div>
+      `;
+    }
+
+    body.innerHTML = `
+      <div class="cr-alert ${step?.status === "error" ? "cr-alert-err" : "cr-alert-info"}">
+        ${step?.message || "Select or create your RunPod Serverless GPU endpoint."}
+      </div>
+      ${tabsHtml}
+      ${formHtml}
+    `;
+    this.renderErrorBanner(body);
+
+    body.querySelectorAll(".cr-tab").forEach((t) => {
+      t.addEventListener("click", () => {
+        this.endpointTab = t.getAttribute("data-tab");
+        this.renderModal();
+      });
+    });
+
+    body.querySelectorAll('#cr-pool-list input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          this.selectedPools.add(cb.value);
+        } else {
+          this.selectedPools.delete(cb.value);
+        }
+        const card = cb.closest(".cr-pool-card");
+        if (card) card.classList.toggle("selected", cb.checked);
+      });
+    });
+
+    footer.innerHTML = `
+      <span class="cr-hint">Mounts volume ${opts.volume_id || "—"} (${volDc || "—"})</span>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-save-ep" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? "Provisioning…" : this.endpointTab === "create" ? "Create Endpoint & Continue" : "Save Endpoint & Continue"}
+      </button>
+    `;
+    footer.querySelector("#cr-save-ep").addEventListener("click", async () => {
+      if (this.endpointTab === "create") {
+        await this.submitStep("/api/remote/setup/step/endpoint", {
+          action: "create",
+          name: body.querySelector("#cr-ep-name").value.trim(),
+          image: body.querySelector("#cr-ep-image").value.trim(),
+          gpu_pools: Array.from(this.selectedPools),
+          min_workers: 0,
+          max_workers: Number(body.querySelector("#cr-ep-maxw").value),
+          idle_timeout: Number(body.querySelector("#cr-ep-idle").value),
+        });
+      } else {
+        const manual = body.querySelector("#cr-ep-manual").value.trim();
+        const selected = body.querySelector("#cr-ep-select").value;
+        await this.submitStep("/api/remote/setup/step/endpoint", {
+          action: "select",
+          endpoint_id: manual || selected,
+        });
+      }
+    });
+  }
+
+  renderMetadataStep(body, footer) {
+    const step = this.findStep("metadata_sync");
+    const volumeHasMeta = Boolean(step?.details?.volume_has_meta);
+    body.innerHTML = `
+      <div class="cr-alert cr-alert-info">
+        ${step?.message || "Sync node definitions and custom node UI extensions from your RunPod worker."}
+      </div>
+      <div class="cr-hint">
+        Introspection briefly wakes 1 Serverless worker to snapshot <code>/object_info</code>, installed custom nodes, and GPU stats onto your Network Volume's <code>_meta/</code> folder. Subsequent startups sync via S3 at $0 GPU cost.
+      </div>
+    `;
+    this.renderErrorBanner(body);
+    footer.innerHTML = `
+      <button type="button" class="cr-btn" id="cr-meta-sync" ${this.busy ? "disabled" : ""}>
+        Sync from Volume (0 GPU)
+      </button>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-meta-intro" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? "Syncing…" : volumeHasMeta ? "Re-run Introspection (GPU)" : "Run Initial Introspection (GPU)"}
+      </button>
+    `;
+    footer.querySelector("#cr-meta-sync").addEventListener("click", async () => {
+      await this.submitStep("/api/remote/setup/step/introspect", { action: "sync" });
+    });
+    footer.querySelector("#cr-meta-intro").addEventListener("click", async () => {
+      await this.submitStep("/api/remote/setup/step/introspect", { action: "introspect" });
+    });
+  }
+
+  async submitStep(url, payload) {
+    this.busy = true;
+    this.errorMsg = "";
+    this.renderModal();
+    try {
+      const updated = await apiJson(url, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      this.status = updated;
+      this.updatePill();
+      if (this.status.ready) {
+        this.closeModal();
+      } else {
+        this.activeStep = this.status.current_step || this.activeStep;
+        await this.ensureStepOptions(this.activeStep);
+        this.renderModal();
+      }
+    } catch (err) {
+      this.errorMsg = err.message;
+      this.renderModal();
+    } finally {
+      this.busy = false;
+      if (this.modalOpen) this.renderModal();
+    }
+  }
+}
+
+app.registerExtension({
+  name: "comfyui_remote.setup",
+  async setup() {
+    const ui = new RemoteSetupUI();
+    await ui.init();
+  },
+});

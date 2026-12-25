@@ -1,0 +1,9 @@
+# List custom node git repositories (one per line) to bake into the RunPod
+# Serverless Docker image at build time.
+# Rename this file to `custom_nodes.txt` before running `docker build`.
+#
+# Format: <git_url> [optional_branch_or_tag]
+# Example:
+# https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git
+# https://github.com/cubiq/ComfyUI_IPAdapter_plus.git
+# https://github.com/rgthree/rgthree-comfy.git

@@ -1,0 +1,108 @@
+name: Build & Publish RunPod Worker Image
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "worker/**"
+      - ".github/workflows/build-worker.yml"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      comfyui_ref:
+        description: "ComfyUI git branch or tag to bake into the worker"
+        required: false
+        default: "master"
+        type: string
+      cuda_flavor:
+        description: "CUDA image flavor ('runtime' is smaller; use 'devel' if custom nodes compile C++/CUDA)"
+        required: false
+        default: "runtime"
+        type: choice
+        options:
+          - runtime
+          - devel
+      tag:
+        description: "Additional Docker tag to publish"
+        required: false
+        default: "latest"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-worker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space for CUDA + PyTorch build
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+          docker system prune -af || true
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase image name & tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/comfyui-remote-worker
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+            type=raw,value=${{ inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag != 'latest' }}
+            type=sha,prefix=sha-
+            type=semver,pattern={{version}}
+
+      - name: Build and push linux/amd64 worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: worker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            COMFYUI_REF=${{ inputs.comfyui_ref || 'master' }}
+            CUDA_FLAVOR=${{ inputs.cuda_flavor || 'runtime' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Print image URL for ComfyUI Remote Setup Wizard
+        run: |
+          IMAGE_LOWER="ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/comfyui-remote-worker:${{ inputs.tag || 'latest' }}"
+          {
+            echo "### RunPod Serverless Worker Image Published"
+            echo ""
+            echo "Paste this image into **Step 4 (Serverless GPU Endpoint)** of ComfyUI Remote:"
+            echo ""
+            echo "\`\`\`"
+            echo "${IMAGE_LOWER}"
+            echo "\`\`\`"
+            echo ""
+            echo "> If your repository is public, make sure the package visibility in GitHub Packages is set to **Public** so RunPod can pull it without registry credentials."
+          } >> "$GITHUB_STEP_SUMMARY"
