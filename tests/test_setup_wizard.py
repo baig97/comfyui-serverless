@@ -173,6 +173,7 @@ class FakeRunPodPlatform:
         app.router.add_post("/v2/network-volumes", self.create_volume)
         app.router.add_get("/v2/serverless", self.list_endpoints)
         app.router.add_post("/v2/serverless", self.create_endpoint)
+        app.router.add_patch("/v2/serverless/{endpoint_id}", self.update_endpoint)
         app.router.add_get("/v2/serverless/{endpoint_id}/workers", self.endpoint_workers)
         # Inference Serverless API v2 routes
         app.router.add_get("/v2/{endpoint_id}/health", self.endpoint_health)
@@ -232,6 +233,16 @@ class FakeRunPodPlatform:
         # Enforce exact RunPod OpenAPI v2 CreateEndpointRequest rules
         if "scaling" not in body or "executionTimeout" in body or "networkVolumeId" in body:
             return web.json_response({"detail": "Request validation failed."}, status=422)
+        if body.get("name") in getattr(self, "reserved_template_names", set()):
+            return web.json_response(
+                {
+                    "detail": (
+                        "endpoint template names must be unique. "
+                        "check that you do not already have an endpoint with a similar template."
+                    )
+                },
+                status=400,
+            )
         assert isinstance(body.get("timeout"), int) and body["timeout"] >= 1000
         assert body.get("flashboot") in (None, "OFF", "FLASHBOOT", "PRIORITY_FLASHBOOT")
         mounts = body.get("mounts") or {}
@@ -250,6 +261,19 @@ class FakeRunPodPlatform:
         }
         self.endpoints.append(new_ep)
         return web.json_response(new_ep, status=201)
+
+    async def update_endpoint(self, request: web.Request) -> web.Response:
+        err = self._check_auth(request)
+        if err:
+            return err
+        eid = request.match_info["endpoint_id"]
+        body = await request.json()
+        for ep in self.endpoints:
+            if ep["id"] == eid:
+                if "name" in body:
+                    ep["name"] = body["name"]
+                return web.json_response(ep, status=200)
+        return web.json_response({"error": "Not found"}, status=404)
 
     async def endpoint_workers(self, request: web.Request) -> web.Response:
         err = self._check_auth(request)
@@ -358,6 +382,16 @@ async def test_runpod_control_client_catalog_and_auth(aiohttp_server, tmp_path: 
         )
         assert created_vol["name"] == "comfy-weights"
         assert created_vol["data_center"] == "EU-RO-1"
+
+        # Verify automatic recovery when RunPod rejects a recently-deleted template name
+        platform.reserved_template_names = {"comfyui-remote-worker"}
+        ep = await ctrl.create_endpoint(
+            name="comfyui-remote-worker",
+            image="myuser/comfyui-remote-worker:latest",
+            gpu_pools=["ADA_24"],
+        )
+        assert ep["id"]
+        assert ep["name"] == "comfyui-remote-worker"
     finally:
         await ctrl.close()
 

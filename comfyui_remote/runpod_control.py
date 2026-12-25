@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from typing import Any
 
 import aiohttp
@@ -493,6 +494,18 @@ class RunPodControlClient:
             "workers": workers,
         }
 
+    async def update_endpoint(
+        self, endpoint_id: str, updates: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Patch an existing RunPod Serverless endpoint (`PATCH /v2/serverless/{id}`)."""
+        eid = endpoint_id.strip()
+        if not eid:
+            raise ValueError("endpoint_id is required.")
+        updated = await self._request("PATCH", f"serverless/{eid}", json_body=updates)
+        if not isinstance(updated, dict):
+            raise RunPodError(f"Unexpected update_endpoint response: {updated}")
+        return updated
+
     async def create_endpoint(
         self,
         *,
@@ -509,8 +522,9 @@ class RunPodControlClient:
         gpu_count: int = 1,
         flashboot: str | None = "FLASHBOOT",
     ) -> dict[str, Any]:
+        clean_name = name.strip()
         payload: dict[str, Any] = {
-            "name": name.strip(),
+            "name": clean_name,
             "image": image.strip(),
             "type": "QUEUE",
             "scaling": {
@@ -536,9 +550,43 @@ class RunPodControlClient:
         if flashboot:
             payload["flashboot"] = flashboot
 
-        created = await self._request("POST", "serverless", json_body=payload)
+        used_fallback_suffix = False
+        try:
+            created = await self._request("POST", "serverless", json_body=payload)
+        except RunPodAPIError as exc:
+            err_lower = str(exc).lower()
+            is_template_clash = exc.status_code == 400 and (
+                "template" in err_lower and "unique" in err_lower
+                or "already exists" in err_lower
+            )
+            if not is_template_clash:
+                raise
+            # RunPod reserves deleted endpoint template names for ~2 minutes (or
+            # clashes with existing templates). Retry with a short unique suffix
+            # so the user never has to manually rename the endpoint.
+            fallback_name = f"{clean_name}-{uuid.uuid4().hex[:4]}"
+            logger.info(
+                "RunPod template name '%s' clashed; retrying endpoint creation as '%s'",
+                clean_name,
+                fallback_name,
+            )
+            retry_payload = dict(payload, name=fallback_name)
+            created = await self._request("POST", "serverless", json_body=retry_payload)
+            used_fallback_suffix = True
+
         if not isinstance(created, dict):
             raise RunPodError(f"Unexpected create_endpoint response: {created}")
+
+        created_id = str(created.get("id") or "")
+        final_name = str(created.get("name") or payload["name"])
+        if used_fallback_suffix and created_id:
+            # Best-effort restore of the clean display name on the newly created endpoint
+            try:
+                patched = await self.update_endpoint(created_id, {"name": clean_name})
+                final_name = str(patched.get("name") or clean_name)
+            except Exception:
+                pass
+
         created_vol_id = network_volume_id or ""
         created_mounts = created.get("mounts")
         if isinstance(created_mounts, dict):
@@ -546,8 +594,8 @@ class RunPodControlClient:
             if isinstance(net_m, list) and net_m and isinstance(net_m[0], dict):
                 created_vol_id = str(net_m[0].get("volumeId") or created_vol_id)
         return {
-            "id": str(created.get("id") or ""),
-            "name": str(created.get("name") or name),
+            "id": created_id,
+            "name": final_name,
             "image": str(created.get("image") or image),
             "network_volume_id": created_vol_id,
             "gpu_pools": gpu_pools,
