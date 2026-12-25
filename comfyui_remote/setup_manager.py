@@ -147,6 +147,8 @@ class SetupManager:
             "api_key_masked": mask_secret(cfg.runpod.api_key),
             "endpoint_id": cfg.runpod.endpoint_id,
             "default_worker_image": cfg.runpod.default_worker_image,
+            "job_timeout_seconds": int(cfg.runpod.job_timeout_seconds),
+            "queue_timeout_seconds": int(cfg.runpod.queue_timeout_seconds),
             "volume_id": cfg.volume.volume_id,
             "volume_name": cfg.volume.volume_name,
             "volume_region": cfg.volume.region,
@@ -580,7 +582,7 @@ class SetupManager:
                 "min_workers": 0,
                 "max_workers": 1,
                 "idle_timeout": 120,
-                "execution_timeout": 600,
+                "execution_timeout": int(cfg.runpod.job_timeout_seconds),
                 "container_disk_gb": 20,
                 "gpu_count": 1,
                 "flashboot_options": ["OFF", "FLASHBOOT", "PRIORITY_FLASHBOOT"],
@@ -718,6 +720,13 @@ class SetupManager:
             if dcs is None and cfg.volume.region:
                 dcs = [cfg.volume.region.upper()]
 
+            exec_timeout = int(body.get("execution_timeout", int(cfg.runpod.job_timeout_seconds)))
+            idle_timeout = int(body.get("idle_timeout", 120))
+            if not (1 <= idle_timeout <= 3600):
+                raise ValueError("idle_timeout must be between 1 and 3600 seconds.")
+            if not (60 <= exec_timeout <= 7200):
+                raise ValueError("execution_timeout must be between 60 and 7200 seconds.")
+
             ep = await control.create_endpoint(
                 name=name,
                 image=image,
@@ -726,8 +735,8 @@ class SetupManager:
                 data_center_ids=dcs,
                 min_workers=int(body.get("min_workers", 0)),
                 max_workers=int(body.get("max_workers", 1)),
-                idle_timeout=int(body.get("idle_timeout", 120)),
-                execution_timeout=int(body.get("execution_timeout", 600)),
+                idle_timeout=idle_timeout,
+                execution_timeout=exec_timeout,
                 container_disk_gb=int(body.get("container_disk_gb", 20)),
                 gpu_count=int(body.get("gpu_count", 1)),
                 flashboot=str(body.get("flashboot") or "FLASHBOOT").strip() or "FLASHBOOT",
@@ -735,8 +744,13 @@ class SetupManager:
             env_updates = {
                 "RUNPOD_ENDPOINT_ID": ep["id"],
                 "RUNPOD_WORKER_IMAGE": image,
+                "COMFY_REMOTE_JOB_TIMEOUT_SECONDS": str(exec_timeout),
             }
-            rp_updates = {"endpoint_id": ep["id"], "default_worker_image": image}
+            rp_updates: dict[str, Any] = {
+                "endpoint_id": ep["id"],
+                "default_worker_image": image,
+                "job_timeout_seconds": float(exec_timeout),
+            }
         elif action == "select":
             ep_id = str(body.get("endpoint_id") or "").strip()
             if not ep_id:
@@ -751,6 +765,44 @@ class SetupManager:
         await self._on_reconfigure({"runpod": rp_updates})
         status = await self.evaluate_status()
         return {"endpoint": ep, **status}
+
+    async def apply_endpoint_settings(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Live-update Idle GPU Timer (`workers.idleTimeout`) and Request Timeout (`timeout`)."""
+        cfg = self._get_config()
+        control = self._get_control()
+        if not cfg.runpod.endpoint_id:
+            raise ValueError("No RunPod Serverless endpoint is configured yet.")
+
+        patch_payload: dict[str, Any] = {}
+        env_updates: dict[str, str] = {}
+        rp_updates: dict[str, Any] = {}
+
+        if "idle_timeout" in body and body["idle_timeout"] is not None:
+            idle_val = int(body["idle_timeout"])
+            if not (1 <= idle_val <= 3600):
+                raise ValueError("Idle GPU timer must be between 1 and 3600 seconds.")
+            patch_payload["workers"] = {"idleTimeout": idle_val}
+
+        if "execution_timeout" in body and body["execution_timeout"] is not None:
+            exec_val = int(body["execution_timeout"])
+            if not (60 <= exec_val <= 7200):
+                raise ValueError("Request timeout must be between 60 and 7200 seconds.")
+            # RunPod API v2 expects `timeout` in milliseconds
+            patch_payload["timeout"] = exec_val * 1000
+            env_updates["COMFY_REMOTE_JOB_TIMEOUT_SECONDS"] = str(exec_val)
+            rp_updates["job_timeout_seconds"] = float(exec_val)
+
+        if not patch_payload:
+            raise ValueError("Provide at least one setting to update (idle_timeout or execution_timeout).")
+
+        updated_ep = await control.update_endpoint(cfg.runpod.endpoint_id, patch_payload)
+        if env_updates:
+            persist_env_updates(cfg.server.env_file_path, env_updates)
+        if rp_updates:
+            await self._on_reconfigure({"runpod": rp_updates})
+
+        status = await self.evaluate_status()
+        return {"updated_endpoint": updated_ep, **status}
 
     async def get_introspect_progress(self) -> dict[str, Any]:
         """Return live Step 5 progress enriched with real-time RunPod worker states."""
@@ -973,6 +1025,18 @@ class SetupManager:
             try:
                 body = await request.json()
                 res = await self.apply_endpoint(body)
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+
+        @routes.patch("/remote/setup/endpoint/settings")
+        @routes.post("/remote/setup/endpoint/settings")
+        async def endpoint_settings(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+                res = await self.apply_endpoint_settings(body if isinstance(body, dict) else {})
                 return web.json_response(res)
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)

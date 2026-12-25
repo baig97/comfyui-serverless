@@ -441,3 +441,82 @@ async def test_e2e_cancellation_and_validation_error_and_csrf(
     assert failed_job["status"] == "failed"
     assert failed_job["execution_error"]["exception_type"] == "value_not_in_list"
     await client.close()
+
+
+async def test_e2e_cold_start_queue_wait_does_not_eat_execution_timeout(
+    aiohttp_server, aiohttp_client, tmp_path: Path
+) -> None:
+    """IN_QUEUE cold-start wait uses `queue_timeout_seconds`, not `job_timeout_seconds`."""
+    vol_dir = tmp_path / "volume"
+    seed_sample_volume(vol_dir)
+
+    jobs: dict[str, dict[str, Any]] = {}
+
+    async def handle_run(request: web.Request) -> web.Response:
+        body = await request.json()
+        pid = body["input"]["prompt_id"]
+        rp_id = "rp-cold-1"
+        jobs[rp_id] = {"status": "IN_QUEUE", "pending": []}
+
+        async def _sim() -> None:
+            # Stay IN_QUEUE longer than job_timeout_seconds (0.35s > 0.25s)
+            await asyncio.sleep(0.35)
+            jobs[rp_id]["status"] = "IN_PROGRESS"
+            jobs[rp_id]["pending"].append(
+                {"output": {"kind": "ws_event", "event": "execution_start", "data": {"prompt_id": pid}}}
+            )
+            await asyncio.sleep(0.08)
+            jobs[rp_id]["pending"].append(
+                {"output": {"kind": "complete", "success": True, "outputs": {}, "meta": {}}}
+            )
+            jobs[rp_id]["status"] = "COMPLETED"
+
+        asyncio.create_task(_sim())
+        return web.json_response({"id": rp_id, "status": "IN_QUEUE"})
+
+    async def handle_stream(request: web.Request) -> web.Response:
+        j = jobs[request.match_info["job_id"]]
+        chunks = list(j["pending"])
+        j["pending"].clear()
+        return web.json_response({"id": request.match_info["job_id"], "status": j["status"], "stream": chunks})
+
+    async def handle_health(request: web.Request) -> web.Response:
+        return web.json_response({"workers": {"idle": 0, "initializing": 1}, "jobs": {"inQueue": 1}})
+
+    rp_app = web.Application()
+    rp_app.router.add_post("/v2/ep_cold/run", handle_run)
+    rp_app.router.add_get("/v2/ep_cold/stream/{job_id}", handle_stream)
+    rp_app.router.add_get("/v2/ep_cold/health", handle_health)
+    rp_srv = await aiohttp_server(rp_app)
+
+    cfg = RemoteConfig(
+        runpod=RunPodConfig(
+            api_key="test_key",
+            endpoint_id="ep_cold",
+            api_base_url=f"http://{rp_srv.host}:{rp_srv.port}/v2",
+            stream_poll_interval=0.06,
+            job_timeout_seconds=0.25,
+            queue_timeout_seconds=5.0,
+        ),
+        volume=VolumeS3Config(local_volume_root=str(vol_dir)),
+        server=ServerConfig(data_dir=tmp_path / "data"),
+    )
+    server = ComfyRemoteServer(cfg)
+    client = await aiohttp_client(server.app)
+
+    pid = str(uuid.uuid4())
+    resp = await client.post(
+        "/api/prompt",
+        json={"prompt_id": pid, "client_id": "c_cold", "prompt": {"1": {"class_type": "SaveImage", "inputs": {}}}},
+    )
+    assert resp.status == 200
+
+    for _ in range(40):
+        jr = await client.get(f"/api/jobs/{pid}")
+        if jr.status == 200 and (await jr.json())["status"] in ("completed", "failed"):
+            break
+        await asyncio.sleep(0.05)
+
+    final_job = await (await client.get(f"/api/jobs/{pid}")).json()
+    assert final_job["status"] == "completed"
+    await client.close()

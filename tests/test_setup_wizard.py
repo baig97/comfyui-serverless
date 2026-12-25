@@ -272,6 +272,10 @@ class FakeRunPodPlatform:
             if ep["id"] == eid:
                 if "name" in body:
                     ep["name"] = body["name"]
+                if "timeout" in body:
+                    ep["timeout"] = int(body["timeout"])
+                if isinstance(body.get("workers"), dict):
+                    ep.setdefault("workers", {}).update(body["workers"])
                 return web.json_response(ep, status=200)
         return web.json_response({"error": "Not found"}, status=404)
 
@@ -601,6 +605,25 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     assert f"RUNPOD_S3_SECRET_KEY={valid_s3_secret}" in env_text
     assert f"RUNPOD_ENDPOINT_ID={st4['endpoint']['id']}" in env_text
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # Live timer updates via PATCH /api/remote/setup/endpoint/settings
+    bad_timers = await client.patch(
+        "/api/remote/setup/endpoint/settings",
+        json={"idle_timeout": 99999},
+    )
+    assert bad_timers.status == 400
+
+    upd_resp = await client.patch(
+        "/api/remote/setup/endpoint/settings",
+        json={"idle_timeout": 300, "execution_timeout": 1800},
+    )
+    assert upd_resp.status == 200
+    upd = await upd_resp.json()
+    assert upd["config"]["job_timeout_seconds"] == 1800
+    ep_step_after = next(s for s in upd["steps"] if s["id"] == "serverless_endpoint")
+    assert ep_step_after["details"]["endpoint"]["idle_timeout"] == 300
+    assert ep_step_after["details"]["endpoint"]["execution_timeout"] == 1800
+    assert "COMFY_REMOTE_JOB_TIMEOUT_SECONDS=1800" in env_file.read_text(encoding="utf-8")
 
     # Deletion detection: even if RunPod's inference `/health` still returns 200
     # briefly after an endpoint is deleted, removing it from Control API list

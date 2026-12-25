@@ -78,7 +78,8 @@ class RunPodConfig(BaseModel):
     )
     request_timeout_seconds: float = Field(default=30.0, gt=0)
     stream_poll_interval: float = Field(default=0.5, gt=0.05)
-    job_timeout_seconds: float = Field(default=600.0, gt=0)
+    job_timeout_seconds: float = Field(default=1200.0, gt=0)
+    queue_timeout_seconds: float = Field(default=600.0, gt=0)
     max_retries: int = Field(default=3, ge=0)
     retry_backoff_seconds: float = Field(default=1.0, gt=0)
 
@@ -299,7 +300,10 @@ def load_config(
             "COMFY_REMOTE_STREAM_POLL_INTERVAL", rp_yaml.get("stream_poll_interval", 0.5)
         ),
         "job_timeout_seconds": _env_float(
-            "COMFY_REMOTE_JOB_TIMEOUT_SECONDS", rp_yaml.get("job_timeout_seconds", 600.0)
+            "COMFY_REMOTE_JOB_TIMEOUT_SECONDS", rp_yaml.get("job_timeout_seconds", 1200.0)
+        ),
+        "queue_timeout_seconds": _env_float(
+            "COMFY_REMOTE_QUEUE_TIMEOUT_SECONDS", rp_yaml.get("queue_timeout_seconds", 600.0)
         ),
         "max_retries": _env_int("COMFY_REMOTE_MAX_RETRIES", rp_yaml.get("max_retries", 3)),
         "retry_backoff_seconds": _env_float(

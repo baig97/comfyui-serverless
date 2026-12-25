@@ -503,9 +503,12 @@ class RemoteExecutor:
             running.runpod_job_id = runpod_job_id
             logger.info("Submitted prompt %s -> RunPod job %s", prompt_id, runpod_job_id)
 
-            deadline = time.monotonic() + self.config.runpod.job_timeout_seconds
+            submitted_at = time.monotonic()
+            in_progress_started_at: float | None = None
             poll_interval = self.config.runpod.stream_poll_interval
-            last_rp_status = str(run_resp.get("status", "IN_QUEUE"))
+            last_rp_status = str(run_resp.get("status", "IN_QUEUE")).upper()
+            if last_rp_status == "IN_PROGRESS":
+                in_progress_started_at = submitted_at
 
             while True:
                 if running.cancel_requested:
@@ -523,23 +526,50 @@ class RemoteExecutor:
                     )
                     break
 
-                if time.monotonic() >= deadline:
-                    try:
-                        await self.runpod.cancel(runpod_job_id)
-                    except Exception:
-                        pass
-                    error_payload = {
-                        "prompt_id": prompt_id,
-                        "exception_type": "TimeoutError",
-                        "exception_message": f"RunPod job {runpod_job_id} timed out after {self.config.runpod.job_timeout_seconds:.0f}s",
-                        "traceback": [],
-                    }
-                    await _record_and_emit("execution_error", error_payload)
-                    break
+                now = time.monotonic()
+                if in_progress_started_at is None:
+                    queue_limit = self.config.runpod.queue_timeout_seconds
+                    if now - submitted_at >= queue_limit:
+                        if not running.cancel_sent:
+                            running.cancel_sent = True
+                            try:
+                                await self.runpod.cancel(runpod_job_id)
+                            except Exception:
+                                pass
+                        error_payload = {
+                            "prompt_id": prompt_id,
+                            "exception_type": "TimeoutError",
+                            "exception_message": (
+                                f"RunPod job {runpod_job_id} waited in queue for {queue_limit:.0f}s "
+                                "without starting on a worker"
+                            ),
+                            "traceback": [],
+                        }
+                        await _record_and_emit("execution_error", error_payload)
+                        break
+                else:
+                    exec_limit = self.config.runpod.job_timeout_seconds
+                    if now - in_progress_started_at >= exec_limit:
+                        if not running.cancel_sent:
+                            running.cancel_sent = True
+                            try:
+                                await self.runpod.cancel(runpod_job_id)
+                            except Exception:
+                                pass
+                        error_payload = {
+                            "prompt_id": prompt_id,
+                            "exception_type": "TimeoutError",
+                            "exception_message": f"RunPod job {runpod_job_id} timed out after {exec_limit:.0f}s of execution",
+                            "traceback": [],
+                        }
+                        await _record_and_emit("execution_error", error_payload)
+                        break
 
                 stream_resp = await self.runpod.stream(runpod_job_id)
-                last_rp_status = str(stream_resp.get("status", last_rp_status))
+                last_rp_status = str(stream_resp.get("status", last_rp_status)).upper()
                 chunks = stream_resp.get("stream") or []
+                if in_progress_started_at is None and (last_rp_status == "IN_PROGRESS" or chunks):
+                    in_progress_started_at = time.monotonic()
 
                 for entry in chunks:
                     payload_chunk = entry.get("output") if isinstance(entry, dict) and "output" in entry else entry

@@ -446,6 +446,11 @@ class RunPodControlClient:
                     or ""
                 )
                 vol_id = str(raw_vid.get("id", "") if isinstance(raw_vid, dict) else raw_vid)
+            raw_timeout = ep.get("timeout")
+            if raw_timeout is not None:
+                exec_timeout = int(round(int(raw_timeout) / 1000)) if int(raw_timeout) >= 1000 else int(raw_timeout)
+            else:
+                exec_timeout = int(ep.get("executionTimeout") or 1200)
             normalized.append(
                 {
                     "id": eid,
@@ -457,6 +462,7 @@ class RunPodControlClient:
                     "min_workers": int(workers.get("min", ep.get("minWorkers", ep.get("workersMin", 0)))),
                     "max_workers": int(workers.get("max", ep.get("maxWorkers", ep.get("workersMax", 1)))),
                     "idle_timeout": int(workers.get("idleTimeout", ep.get("idleTimeout", 60))),
+                    "execution_timeout": exec_timeout,
                 }
             )
         return normalized
@@ -517,7 +523,7 @@ class RunPodControlClient:
         min_workers: int = 0,
         max_workers: int = 1,
         idle_timeout: int = 120,
-        execution_timeout: int = 600,
+        execution_timeout: int = 1200,
         container_disk_gb: int = 20,
         gpu_count: int = 1,
         flashboot: str | None = "FLASHBOOT",

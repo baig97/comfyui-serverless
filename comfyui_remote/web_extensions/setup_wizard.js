@@ -536,6 +536,44 @@ function injectStyles() {
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
+    .cr-section-card {
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .cr-section-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #e2e8f0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .cr-preset-row {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+    .cr-preset-btn {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #cbd5e1;
+      cursor: pointer;
+    }
+    .cr-preset-btn:hover {
+      background: rgba(59, 130, 246, 0.2);
+      border-color: #60a5fa;
+      color: #fff;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -835,17 +873,98 @@ class RemoteSetupUI {
 
   renderOverview(body, footer) {
     const cfg = this.status?.config || {};
+    const epStep = this.findStep("serverless_endpoint");
+    const epInfo = epStep?.details?.endpoint || null;
+    const currentIdle = epInfo?.idle_timeout ?? 120;
+    const currentExec = cfg.job_timeout_seconds ?? epInfo?.execution_timeout ?? 1200;
+    const gpuPoolsStr = epInfo?.gpu_pools?.length ? epInfo.gpu_pools.join(", ") : "—";
+
+    const timersCardHtml = cfg.endpoint_id
+      ? `
+      <div class="cr-section-card">
+        <div class="cr-section-title">
+          <span>Serverless Timers</span>
+          <button type="button" class="cr-btn cr-btn-primary" id="cr-save-timers" style="padding:5px 12px; font-size:12px;">
+            Save Timers
+          </button>
+        </div>
+        <div class="cr-row">
+          <div class="cr-field">
+            <label for="cr-ov-idle">Idle GPU Timer (seconds)</label>
+            <input id="cr-ov-idle" type="number" min="1" max="3600" value="${currentIdle}" />
+            <div class="cr-preset-row">
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-idle" data-val="30">30s</button>
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-idle" data-val="120">2m</button>
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-idle" data-val="300">5m</button>
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-idle" data-val="600">10m</button>
+            </div>
+            <div class="cr-hint">Time an idle GPU stays warm before sleeping to $0.</div>
+          </div>
+          <div class="cr-field">
+            <label for="cr-ov-exec">Request Timeout (seconds)</label>
+            <input id="cr-ov-exec" type="number" min="60" max="7200" value="${currentExec}" />
+            <div class="cr-preset-row">
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-exec" data-val="600">10m</button>
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-exec" data-val="1200">20m</button>
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-exec" data-val="1800">30m</button>
+              <button type="button" class="cr-preset-btn" data-target="cr-ov-exec" data-val="3600">60m</button>
+            </div>
+            <div class="cr-hint">Max active workflow runtime (excludes cold-start wait).</div>
+          </div>
+        </div>
+      </div>
+      `
+      : "";
+
     body.innerHTML = `
       <div class="cr-alert cr-alert-ok">ComfyUI Remote is connected and ready to run workflows on RunPod Serverless.</div>
       <div class="cr-kv">
         <div class="cr-kv-k">API Key</div><div class="cr-kv-v">${cfg.api_key_masked || "Configured"}</div>
         <div class="cr-kv-k">Network Volume</div><div class="cr-kv-v">${cfg.volume_name || cfg.volume_id || "Local"} (${cfg.volume_region || "local"})</div>
         <div class="cr-kv-k">S3 Endpoint</div><div class="cr-kv-v">${cfg.local_volume_mode ? "Local volume mode" : cfg.s3_endpoint_url || "—"}</div>
-        <div class="cr-kv-k">Serverless Endpoint</div><div class="cr-kv-v">${cfg.endpoint_id || "—"}</div>
+        <div class="cr-kv-k">Serverless Endpoint</div><div class="cr-kv-v">${epInfo?.name ? `${epInfo.name} (${cfg.endpoint_id})` : cfg.endpoint_id || "—"}</div>
+        <div class="cr-kv-k">GPU Pool(s)</div><div class="cr-kv-v">${gpuPoolsStr}</div>
         <div class="cr-kv-k">Config File</div><div class="cr-kv-v">${cfg.env_file || ".env"}</div>
       </div>
+      ${timersCardHtml}
     `;
     this.renderErrorBanner(body);
+
+    body.querySelectorAll(".cr-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetId = btn.getAttribute("data-target");
+        const val = btn.getAttribute("data-val");
+        const inp = targetId ? body.querySelector(`#${targetId}`) : null;
+        if (inp && val) inp.value = val;
+      });
+    });
+
+    body.querySelector("#cr-save-timers")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const idleVal = Number(body.querySelector("#cr-ov-idle")?.value);
+      const execVal = Number(body.querySelector("#cr-ov-exec")?.value);
+      btn.disabled = true;
+      btn.innerHTML = `<span class="cr-spinner cr-spinner-sm"></span>Saving…`;
+      this.errorMsg = "";
+      this.infoMsg = "";
+      try {
+        const updated = await apiJson("/api/remote/setup/endpoint/settings", {
+          method: "PATCH",
+          body: JSON.stringify({
+            idle_timeout: idleVal,
+            execution_timeout: execVal,
+          }),
+        });
+        this.status = updated;
+        this.updatePill();
+        this.infoMsg = `Timers saved live: Idle GPU ${idleVal}s · Request Timeout ${execVal}s.`;
+        this.renderModal();
+      } catch (err) {
+        this.errorMsg = err.message;
+        this.renderModal();
+      }
+    });
+
     footer.innerHTML = `
       <div style="display:flex; gap:8px;">
         <button type="button" class="cr-btn" id="cr-btn-sync">Sync Volume (0 GPU)</button>
@@ -1196,9 +1315,14 @@ class RemoteSetupUI {
             <input id="cr-ep-maxw" type="number" min="1" max="20" value="${defs.max_workers || 1}" />
           </div>
           <div class="cr-field">
-            <label for="cr-ep-idle">Idle Timeout (seconds)</label>
-            <input id="cr-ep-idle" type="number" min="5" max="3600" value="${defs.idle_timeout || 120}" />
+            <label for="cr-ep-idle">Idle GPU Timer (seconds)</label>
+            <input id="cr-ep-idle" type="number" min="1" max="3600" value="${defs.idle_timeout || 120}" />
           </div>
+        </div>
+        <div class="cr-field">
+          <label for="cr-ep-exec">Request Timeout (seconds)</label>
+          <input id="cr-ep-exec" type="number" min="60" max="7200" value="${defs.execution_timeout || 1200}" />
+          <div class="cr-hint">Max active workflow runtime (20m default for heavy 3D/video workflows; cold-start wait is tracked separately).</div>
         </div>
       `;
     }
@@ -1249,6 +1373,7 @@ class RemoteSetupUI {
             min_workers: 0,
             max_workers: Number(body.querySelector("#cr-ep-maxw").value),
             idle_timeout: Number(body.querySelector("#cr-ep-idle").value),
+            execution_timeout: Number(body.querySelector("#cr-ep-exec").value),
           },
           "Provisioning RunPod Serverless GPU endpoint (with FlashBoot enabled)…"
         );
