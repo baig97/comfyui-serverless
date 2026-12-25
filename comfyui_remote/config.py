@@ -159,6 +159,15 @@ class ServerConfig(BaseModel):
         description="Allow installing custom nodes from raw git URLs via Manager UI / CLI.",
     )
     node_install_timeout_seconds: float = Field(default=600.0, gt=0)
+    model_download_timeout_seconds: float = Field(default=1800.0, gt=0)
+    hf_token: str = Field(
+        default="",
+        description="Optional Hugging Face token for gated model downloads (forwarded only to huggingface.co).",
+    )
+    civitai_api_key: str = Field(
+        default="",
+        description="Optional CivitAI API key for gated/authenticated model downloads (forwarded only to civitai.com).",
+    )
     comfy_registry_url: str = Field(default="https://api.comfy.org")
     # Optional explicit mapping: {"MyCustomNodeClass": "my-registry-pack-id"}
     node_class_overrides: dict[str, str] = Field(default_factory=dict)
@@ -362,6 +371,14 @@ def load_config(
         "node_install_timeout_seconds": _env_float(
             "COMFY_REMOTE_NODE_INSTALL_TIMEOUT",
             srv_yaml.get("node_install_timeout_seconds", 600.0),
+        ),
+        "model_download_timeout_seconds": _env_float(
+            "COMFY_REMOTE_MODEL_DOWNLOAD_TIMEOUT",
+            srv_yaml.get("model_download_timeout_seconds", 1800.0),
+        ),
+        "hf_token": _env_str("HF_TOKEN", str(srv_yaml.get("hf_token", ""))),
+        "civitai_api_key": _env_str(
+            "CIVITAI_API_KEY", str(srv_yaml.get("civitai_api_key", ""))
         ),
         "comfy_registry_url": _env_str(
             "COMFY_REMOTE_REGISTRY_URL",

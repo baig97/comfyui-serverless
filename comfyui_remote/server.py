@@ -33,6 +33,7 @@ from comfyui_remote.executor import RemoteExecutor
 from comfyui_remote.jobs import JobStatus, get_all_jobs, get_job_by_id, validate_job_id
 from comfyui_remote.media import MediaManager
 from comfyui_remote.metadata_sync import MetadataSyncService
+from comfyui_remote.model_downloader import RemoteModelDownloader
 from comfyui_remote.node_manager import LocalNodeManager
 from comfyui_remote.protocol import (
     encode_binary_preview,
@@ -304,6 +305,12 @@ class ComfyRemoteServer:
             ws_broadcaster=self,
             node_manager=self.node_manager,
         )
+        self.model_downloader = RemoteModelDownloader(
+            config=config,
+            storage=self.storage,
+            runpod_client=self.runpod,
+            metadata=self.metadata,
+        )
         self.setup_manager = SetupManager(
             get_config=lambda: self.config,
             get_storage=lambda: self.storage,
@@ -396,6 +403,13 @@ class ComfyRemoteServer:
         self.executor.config = new_cfg
         self.executor.runpod = self.runpod
 
+        self.model_downloader.reconfigure(
+            config=new_cfg,
+            storage=self.storage,
+            runpod_client=self.runpod,
+            metadata=self.metadata,
+        )
+
     # --- WSBroadcaster implementation ---
 
     async def send_json(self, event: str, data: Any, sid: str | None = None) -> None:
@@ -451,6 +465,7 @@ class ComfyRemoteServer:
     async def _on_cleanup(self, app: web.Application) -> None:
         await self.executor.stop()
         await self.node_manager.stop()
+        await self.model_downloader.stop()
         for ws in list(self.sockets.values()):
             if not ws.closed:
                 await ws.close()
@@ -508,12 +523,25 @@ class ComfyRemoteServer:
             return ws
 
         @routes.get("/")
+        @routes.get("/index.html")
         async def get_root(request: web.Request) -> web.StreamResponse:
-            resp = web.FileResponse(self.web_root / "index.html")
-            resp.headers["Cache-Control"] = "no-store, must-revalidate"
-            resp.headers["Pragma"] = "no-cache"
-            resp.headers["Expires"] = "0"
-            return resp
+            index_path = self.web_root / "index.html"
+            html = index_path.read_text(encoding="utf-8")
+            bridge_tag = '<script src="/extensions/comfyui_remote/remote_host_bridge.js"></script>'
+            if bridge_tag not in html:
+                if "<head>" in html:
+                    html = html.replace("<head>", f"<head>\n    {bridge_tag}", 1)
+                else:
+                    html = f"{bridge_tag}\n{html}"
+            return web.Response(
+                text=html,
+                content_type="text/html",
+                headers={
+                    "Cache-Control": "no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
 
         @routes.get("/health")
         async def get_health(request: web.Request) -> web.Response:
@@ -855,6 +883,8 @@ class ComfyRemoteServer:
             self.node_manager.add_routes(manager_routes)
 
         # --- Interactive Setup Checklist & Dynamic Provisioning routes ---
+        # Setup wizard & remote model download routes
+        self.model_downloader.add_routes(routes)
         self.setup_manager.add_routes(routes)
 
         # --- ComfyUI Remote management endpoints ---
@@ -907,7 +937,7 @@ class ComfyRemoteServer:
         # Mount all routes under BOTH `/api/...` and legacy unprefixed `/...` (matching ComfyUI server.py)
         api_routes = web.RouteTableDef()
         for route in routes:
-            if isinstance(route, web.RouteDef) and route.path not in ("/", "/ws", "/health"):
+            if isinstance(route, web.RouteDef) and route.path not in ("/", "/index.html", "/ws", "/health"):
                 api_routes.route(route.method, "/api" + route.path)(route.handler, **route.kwargs)
 
         # ComfyUI-Manager v4 frontend calls `/api/v2/...` (and legacy `/v2/...`, `/api/...`, `/...`)

@@ -477,6 +477,9 @@ class MetadataSyncService:
                 top_dir, inner_rel = parts[0], parts[1]
                 if not inner_rel:
                     continue
+                base_name = os.path.basename(inner_rel)
+                if base_name.startswith(".") or base_name.endswith((".part", ".lock")):
+                    continue
                 cat_info = sub_to_category.get(top_dir)
                 if cat_info is None:
                     # Support custom model subfolders transparently
