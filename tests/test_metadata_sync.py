@@ -49,6 +49,12 @@ async def test_object_info_patching_v1_v3_and_custom_overrides(tmp_path: Path) -
     vol_dir = tmp_path / "volume"
     seed_sample_volume(vol_dir)
 
+    # Seed background_removal & geometry_estimation models (ComfyUI 0.50+ nodes)
+    (vol_dir / "models" / "background_removal").mkdir(parents=True, exist_ok=True)
+    (vol_dir / "models" / "background_removal" / "birefnet.safetensors").write_bytes(b"br")
+    (vol_dir / "models" / "geometry_estimation").mkdir(parents=True, exist_ok=True)
+    (vol_dir / "models" / "geometry_estimation" / "moge_2.safetensors").write_bytes(b"mg")
+
     # Seed an input image on the remote volume
     (vol_dir / "input").mkdir(parents=True, exist_ok=True)
     (vol_dir / "input" / "hero.png").write_bytes(make_png_bytes())
@@ -68,6 +74,14 @@ async def test_object_info_patching_v1_v3_and_custom_overrides(tmp_path: Path) -
         "VAELoader": {
             "input": {"required": {"vae_name": [["pixel_space", "taesd", "old_vae.safetensors"], {}]}},
             "output": ["VAE"],
+        },
+        "LoadBackgroundRemovalModel": {
+            "input": {"required": {"bg_removal_name": ["COMBO", {"options": []}]}},
+            "output": ["BG_REMOVAL_MODEL"],
+        },
+        "LoadMoGeModel": {
+            "input": {"required": {"model_name": ["COMBO", {"options": []}]}},
+            "output": ["MOGE_MODEL"],
         },
         "LoadImage": {
             "input": {"required": {"image": [["stale_img.png"], {"image_upload": True}]}},
@@ -130,6 +144,12 @@ async def test_object_info_patching_v1_v3_and_custom_overrides(tmp_path: Path) -
         "sdxl_vae.safetensors",
     ]
     assert patched["LoadImage"]["input"]["required"]["image"][0] == ["hero.png"]
+    assert patched["LoadBackgroundRemovalModel"]["input"]["required"]["bg_removal_name"][1]["options"] == [
+        "birefnet.safetensors"
+    ]
+    assert patched["LoadMoGeModel"]["input"]["required"]["model_name"][1]["options"] == [
+        "moge_2.safetensors"
+    ]
     assert patched["CustomWeightNode"]["input"]["required"]["custom_lora"][0] == [
         "detail_tweaker.safetensors"
     ]
