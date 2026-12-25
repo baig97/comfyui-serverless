@@ -24,7 +24,9 @@ def test_default_config_derives_s3_endpoint(tmp_path: Path, monkeypatch: pytest.
 
     cfg = load_config(env_file=tmp_path / ".env.missing")
     assert cfg.runpod.is_configured is False
+    assert cfg.runpod.default_worker_image == "ghcr.io/baig97/comfyui-remote-worker:latest"
     assert cfg.volume.is_configured is False
+    assert cfg.volume.region == "eu-ro-1"
     assert cfg.volume.endpoint_url == "https://s3api-eu-ro-1.runpod.io"
     assert cfg.server.host == "127.0.0.1"
     assert cfg.server.port == 8188

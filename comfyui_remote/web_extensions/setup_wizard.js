@@ -613,6 +613,8 @@ class RemoteSetupUI {
     this.volumeTab = "create";
     this.endpointTab = "create";
     this.selectedPools = new Set();
+    this.editingOverviewPools = false;
+    this.overviewSelectedPools = new Set();
     this.introspectProgress = null;
     this._introspectStartMs = 0;
     this._introspectPollTimer = null;
@@ -748,14 +750,22 @@ class RemoteSetupUI {
         const volId = this.endpointOptions.volume_id || "";
         const hasVolumeMatchedEp = volId && existingEps.some((ep) => ep.network_volume_id === volId);
         this.endpointTab = hasVolumeMatchedEp ? "select" : "create";
-        // Pre-select the best compatible pool in the volume's datacenter (preferring HIGH stock 24GB like ADA_24)
+        // Pre-select recommended multi-pool fallback set (e.g. ADA_24 + AMPERE_24 + ADA_32_PRO)
+        // available in the volume's datacenter so single-pool capacity dips automatically spill over.
         const compatible = (this.endpointOptions.gpu_pools || []).filter((p) => p.available_in_volume_dc);
         if (this.selectedPools.size === 0 && compatible.length > 0) {
-          const preferred =
-            compatible.find((p) => p.pool === "ADA_24" && p.volume_dc_availability === "HIGH") ||
-            compatible.find((p) => p.volume_dc_availability === "HIGH") ||
-            compatible[0];
-          this.selectedPools.add(preferred.pool);
+          const defaultPools = this.endpointOptions.defaults?.gpu_pools || [];
+          const compatIds = new Set(compatible.map((p) => p.pool));
+          const initial = defaultPools.filter((pid) => compatIds.has(pid));
+          if (initial.length > 0) {
+            initial.forEach((pid) => this.selectedPools.add(pid));
+          } else {
+            const preferred =
+              compatible.find((p) => p.pool === "ADA_24" && p.volume_dc_availability === "HIGH") ||
+              compatible.find((p) => p.volume_dc_availability === "HIGH") ||
+              compatible[0];
+            this.selectedPools.add(preferred.pool);
+          }
         }
       } catch (err) {
         this.endpointOptions = null;
@@ -871,13 +881,114 @@ class RemoteSetupUI {
     container.prepend(div);
   }
 
+  buildPoolChecklistHtml(pools, selectedSet, volDc, listId = "cr-pool-list") {
+    const compatiblePools = (pools || []).filter((p) => p.available_in_volume_dc);
+    const unavailablePools = (pools || []).filter((p) => !p.available_in_volume_dc);
+
+    const badgeCls = (avail) => {
+      const a = String(avail || "NONE").toUpperCase();
+      if (a === "HIGH") return "cr-badge cr-badge-high";
+      if (a === "MEDIUM") return "cr-badge cr-badge-medium";
+      if (a === "LOW") return "cr-badge cr-badge-low";
+      return "cr-badge cr-badge-none";
+    };
+
+    const formatPrice = (p) => {
+      if (p.price_per_hr == null) return "<span>—</span>";
+      const hr = `$${Number(p.price_per_hr).toFixed(2)}/hr`;
+      const sec = p.price_per_sec != null ? `<small>~$${Number(p.price_per_sec).toFixed(5)}/s</small>` : "";
+      return `${hr}${sec}`;
+    };
+
+    const compatibleCards = compatiblePools.length
+      ? compatiblePools
+          .map((p) => {
+            const checked = selectedSet.has(p.pool);
+            const gpuList = (p.compatible_gpus || [])
+              .map((g) => `${g.name} (${g.availability})`)
+              .join(", ");
+            return `
+              <label class="cr-pool-card ${checked ? "selected" : ""}" data-pool="${p.pool}">
+                <input type="checkbox" value="${p.pool}" ${checked ? "checked" : ""} />
+                <div class="cr-pool-main">
+                  <div class="cr-pool-top">
+                    <span>${p.memory_gb} GB VRAM · ${p.pool}</span>
+                    <span class="${badgeCls(p.volume_dc_availability)}">${p.volume_dc_availability}</span>
+                  </div>
+                  <div class="cr-pool-gpus">${gpuList || p.all_gpus.join(", ")}</div>
+                </div>
+                <div class="cr-pool-price">${formatPrice(p)}</div>
+              </label>
+            `;
+          })
+          .join("")
+      : `<div class="cr-alert cr-alert-warn">No Serverless GPU pools reported available in ${volDc || "your volume datacenter"}.</div>`;
+
+    const unavailableHtml = unavailablePools.length
+      ? `
+        <details class="cr-details">
+          <summary>Unavailable in ${volDc || "volume datacenter"} (${unavailablePools.length} pools — requires a volume in another datacenter)</summary>
+          <div class="cr-pool-list" style="margin-top:6px;">
+            ${unavailablePools
+              .map(
+                (p) => `
+                <div class="cr-pool-card disabled">
+                  <div class="cr-pool-main">
+                    <div class="cr-pool-top">
+                      <span>${p.memory_gb} GB VRAM · ${p.pool}</span>
+                      <span class="cr-badge cr-badge-none">Not in ${volDc}</span>
+                    </div>
+                    <div class="cr-pool-gpus">${(p.all_gpus || []).join(", ")}</div>
+                  </div>
+                  <div class="cr-pool-price">${formatPrice(p)}</div>
+                </div>
+              `
+              )
+              .join("")}
+          </div>
+        </details>
+      `
+      : "";
+
+    return {
+      listHtml: `<div class="cr-pool-list" id="${listId}">${compatibleCards}</div>`,
+      unavailableHtml,
+    };
+  }
+
   renderOverview(body, footer) {
     const cfg = this.status?.config || {};
     const epStep = this.findStep("serverless_endpoint");
     const epInfo = epStep?.details?.endpoint || null;
     const currentIdle = epInfo?.idle_timeout ?? 120;
     const currentExec = cfg.job_timeout_seconds ?? epInfo?.execution_timeout ?? 1200;
-    const gpuPoolsStr = epInfo?.gpu_pools?.length ? epInfo.gpu_pools.join(", ") : "—";
+    const currentPools = epInfo?.gpu_pools || [];
+    const gpuPoolsStr = currentPools.length ? currentPools.join(", ") : "—";
+
+    let poolsEditorHtml = "";
+    if (cfg.endpoint_id && this.editingOverviewPools && this.endpointOptions) {
+      const volDc = this.endpointOptions.volume_data_center || (cfg.volume_region || "").toUpperCase();
+      const { listHtml, unavailableHtml } = this.buildPoolChecklistHtml(
+        this.endpointOptions.gpu_pools || [],
+        this.overviewSelectedPools,
+        volDc,
+        "cr-ov-pool-list"
+      );
+      poolsEditorHtml = `
+      <div class="cr-section-card">
+        <div class="cr-section-title">
+          <span>Serverless GPU Pools (${this.overviewSelectedPools.size} selected)</span>
+          <div style="display:flex; gap:6px;">
+            <button type="button" class="cr-btn" id="cr-cancel-pools" style="padding:5px 10px; font-size:12px;">Cancel</button>
+            <button type="button" class="cr-btn cr-btn-primary" id="cr-save-pools" style="padding:5px 12px; font-size:12px;">Save GPU Pools</button>
+          </div>
+        </div>
+        ${listHtml}
+        <div class="cr-hint">Select multiple pools in <strong>${volDc || "your region"}</strong> so RunPod can automatically spill over when one GPU type is busy.</div>
+        ${unavailableHtml}
+      </div>
+      `;
+    }
 
     const timersCardHtml = cfg.endpoint_id
       ? `
@@ -923,12 +1034,85 @@ class RemoteSetupUI {
         <div class="cr-kv-k">Network Volume</div><div class="cr-kv-v">${cfg.volume_name || cfg.volume_id || "Local"} (${cfg.volume_region || "local"})</div>
         <div class="cr-kv-k">S3 Endpoint</div><div class="cr-kv-v">${cfg.local_volume_mode ? "Local volume mode" : cfg.s3_endpoint_url || "—"}</div>
         <div class="cr-kv-k">Serverless Endpoint</div><div class="cr-kv-v">${epInfo?.name ? `${epInfo.name} (${cfg.endpoint_id})` : cfg.endpoint_id || "—"}</div>
-        <div class="cr-kv-k">GPU Pool(s)</div><div class="cr-kv-v">${gpuPoolsStr}</div>
+        <div class="cr-kv-k">GPU Pool(s)</div>
+        <div class="cr-kv-v" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <span>${gpuPoolsStr}</span>
+          ${cfg.endpoint_id && !this.editingOverviewPools ? `<button type="button" class="cr-preset-btn" id="cr-edit-pools">Edit GPUs</button>` : ""}
+        </div>
         <div class="cr-kv-k">Config File</div><div class="cr-kv-v">${cfg.env_file || ".env"}</div>
       </div>
+      ${poolsEditorHtml}
       ${timersCardHtml}
     `;
     this.renderErrorBanner(body);
+
+    body.querySelector("#cr-edit-pools")?.addEventListener("click", async () => {
+      this.errorMsg = "";
+      this.infoMsg = "";
+      this.overviewSelectedPools = new Set(currentPools);
+      if (!this.endpointOptions) {
+        this.loadingOptions = true;
+        this.loadingMessage = "Loading live Serverless GPU pools from RunPod…";
+        this.renderModal();
+        try {
+          this.endpointOptions = await apiJson("/api/remote/setup/options/endpoints");
+        } catch (err) {
+          this.errorMsg = err.message;
+        } finally {
+          this.loadingOptions = false;
+          this.loadingMessage = "";
+        }
+      }
+      this.editingOverviewPools = Boolean(this.endpointOptions);
+      this.renderModal();
+    });
+
+    body.querySelector("#cr-cancel-pools")?.addEventListener("click", () => {
+      this.editingOverviewPools = false;
+      this.renderModal();
+    });
+
+    body.querySelectorAll('#cr-ov-pool-list input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          this.overviewSelectedPools.add(cb.value);
+        } else {
+          this.overviewSelectedPools.delete(cb.value);
+        }
+        const card = cb.closest(".cr-pool-card");
+        if (card) card.classList.toggle("selected", cb.checked);
+        const titleSpan = body.querySelector("#cr-ov-pool-list")?.closest(".cr-section-card")?.querySelector(".cr-section-title span");
+        if (titleSpan) titleSpan.textContent = `Serverless GPU Pools (${this.overviewSelectedPools.size} selected)`;
+      });
+    });
+
+    body.querySelector("#cr-save-pools")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const pools = Array.from(this.overviewSelectedPools);
+      if (pools.length === 0) {
+        this.errorMsg = "Select at least one GPU pool.";
+        this.renderModal();
+        return;
+      }
+      btn.disabled = true;
+      btn.innerHTML = `<span class="cr-spinner cr-spinner-sm"></span>Saving…`;
+      this.errorMsg = "";
+      this.infoMsg = "";
+      try {
+        const updated = await apiJson("/api/remote/setup/endpoint/settings", {
+          method: "PATCH",
+          body: JSON.stringify({ gpu_pools: pools }),
+        });
+        this.status = updated;
+        this.editingOverviewPools = false;
+        this.updatePill();
+        this.infoMsg = `GPU pools updated live: ${pools.join(", ")}.`;
+        this.renderModal();
+      } catch (err) {
+        this.errorMsg = err.message;
+        this.renderModal();
+      }
+    });
 
     body.querySelectorAll(".cr-preset-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1055,6 +1239,7 @@ class RemoteSetupUI {
         </div>
       `;
     } else {
+      const defaultDc = (opts.default_data_center || "EU-RO-1").toUpperCase();
       const dcOpts = dcs.length
         ? dcs
             .map((dc) => {
@@ -1062,7 +1247,9 @@ class RemoteSetupUI {
               const priceStr = stdPrice != null ? ` · $${stdPrice}/GB/mo` : "";
               const gpuStr = dc.available_gpu_count ? ` · ${dc.available_gpu_count} GPUs` : "";
               const regionStr = dc.region ? ` (${dc.region})` : "";
-              return `<option value="${dc.id}">${dc.id}${regionStr}${priceStr}${gpuStr}</option>`;
+              const isDefault = String(dc.id || "").toUpperCase() === defaultDc;
+              const defTag = isDefault ? " · Default" : "";
+              return `<option value="${dc.id}" ${isDefault ? "selected" : ""}>${dc.id}${regionStr}${priceStr}${gpuStr}${defTag}</option>`;
             })
             .join("")
         : `<option value="">No datacenters returned by RunPod API</option>`;
@@ -1195,24 +1382,6 @@ class RemoteSetupUI {
     const defs = opts.defaults || {};
     const volDc = opts.volume_data_center || "";
 
-    const compatiblePools = pools.filter((p) => p.available_in_volume_dc);
-    const unavailablePools = pools.filter((p) => !p.available_in_volume_dc);
-
-    const badgeCls = (avail) => {
-      const a = String(avail || "NONE").toUpperCase();
-      if (a === "HIGH") return "cr-badge cr-badge-high";
-      if (a === "MEDIUM") return "cr-badge cr-badge-medium";
-      if (a === "LOW") return "cr-badge cr-badge-low";
-      return "cr-badge cr-badge-none";
-    };
-
-    const formatPrice = (p) => {
-      if (p.price_per_hr == null) return "<span>—</span>";
-      const hr = `$${Number(p.price_per_hr).toFixed(2)}/hr`;
-      const sec = p.price_per_sec != null ? `<small>~$${Number(p.price_per_sec).toFixed(5)}/s</small>` : "";
-      return `${hr}${sec}`;
-    };
-
     const tabsHtml = `
       <div class="cr-tabs">
         <button type="button" class="cr-tab ${this.endpointTab === "create" ? "active" : ""}" data-tab="create">Create New Endpoint</button>
@@ -1242,55 +1411,12 @@ class RemoteSetupUI {
         </div>
       `;
     } else {
-      const compatibleCards = compatiblePools.length
-        ? compatiblePools
-            .map((p) => {
-              const checked = this.selectedPools.has(p.pool);
-              const gpuList = (p.compatible_gpus || [])
-                .map((g) => `${g.name} (${g.availability})`)
-                .join(", ");
-              return `
-                <label class="cr-pool-card ${checked ? "selected" : ""}" data-pool="${p.pool}">
-                  <input type="checkbox" value="${p.pool}" ${checked ? "checked" : ""} />
-                  <div class="cr-pool-main">
-                    <div class="cr-pool-top">
-                      <span>${p.memory_gb} GB VRAM · ${p.pool}</span>
-                      <span class="${badgeCls(p.volume_dc_availability)}">${p.volume_dc_availability}</span>
-                    </div>
-                    <div class="cr-pool-gpus">${gpuList || p.all_gpus.join(", ")}</div>
-                  </div>
-                  <div class="cr-pool-price">${formatPrice(p)}</div>
-                </label>
-              `;
-            })
-            .join("")
-        : `<div class="cr-alert cr-alert-warn">No Serverless GPU pools reported available in ${volDc || "your volume datacenter"}.</div>`;
-
-      const unavailableHtml = unavailablePools.length
-        ? `
-          <details class="cr-details">
-            <summary>Unavailable in ${volDc || "volume datacenter"} (${unavailablePools.length} pools — requires a volume in another datacenter)</summary>
-            <div class="cr-pool-list" style="margin-top:6px;">
-              ${unavailablePools
-                .map(
-                  (p) => `
-                  <div class="cr-pool-card disabled">
-                    <div class="cr-pool-main">
-                      <div class="cr-pool-top">
-                        <span>${p.memory_gb} GB VRAM · ${p.pool}</span>
-                        <span class="cr-badge cr-badge-none">Not in ${volDc}</span>
-                      </div>
-                      <div class="cr-pool-gpus">${(p.all_gpus || []).join(", ")}</div>
-                    </div>
-                    <div class="cr-pool-price">${formatPrice(p)}</div>
-                  </div>
-                `
-                )
-                .join("")}
-            </div>
-          </details>
-        `
-        : "";
+      const { listHtml, unavailableHtml } = this.buildPoolChecklistHtml(
+        pools,
+        this.selectedPools,
+        volDc,
+        "cr-pool-list"
+      );
 
       formHtml = `
         <div class="cr-row">
@@ -1300,13 +1426,13 @@ class RemoteSetupUI {
           </div>
           <div class="cr-field">
             <label for="cr-ep-image">Worker Docker Image</label>
-            <input id="cr-ep-image" type="text" placeholder="youruser/comfyui-remote-worker:latest" value="${opts.default_worker_image || ""}" />
+            <input id="cr-ep-image" type="text" placeholder="ghcr.io/baig97/comfyui-remote-worker:latest" value="${opts.default_worker_image || "ghcr.io/baig97/comfyui-remote-worker:latest"}" />
           </div>
         </div>
         <div class="cr-field">
-          <label>Compatible Serverless GPU Pools in ${volDc || "RunPod"} (select 1 or more)</label>
-          <div class="cr-pool-list" id="cr-pool-list">${compatibleCards}</div>
-          <div class="cr-hint">Your Network Volume (${opts.volume_id || "—"}) is in <strong>${volDc || "—"}</strong>, so only Serverless pools stocked in ${volDc || "that datacenter"} can mount it. You are billed per active second at the hourly rate shown.</div>
+          <label id="cr-pool-label">Compatible Serverless GPU Pools in ${volDc || "RunPod"} (${this.selectedPools.size} selected — pick multiple for failover)</label>
+          ${listHtml}
+          <div class="cr-hint">Your Network Volume (${opts.volume_id || "—"}) is in <strong>${volDc || "—"}</strong>. Selecting multiple 24–32 GB pools prevents throttling when one GPU type is busy. You are billed per active second at the hourly rate shown.</div>
           ${unavailableHtml}
         </div>
         <div class="cr-row">
@@ -1352,6 +1478,10 @@ class RemoteSetupUI {
         }
         const card = cb.closest(".cr-pool-card");
         if (card) card.classList.toggle("selected", cb.checked);
+        const lbl = body.querySelector("#cr-pool-label");
+        if (lbl) {
+          lbl.textContent = `Compatible Serverless GPU Pools in ${volDc || "RunPod"} (${this.selectedPools.size} selected — pick multiple for failover)`;
+        }
       });
     });
 

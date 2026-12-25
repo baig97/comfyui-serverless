@@ -276,6 +276,8 @@ class FakeRunPodPlatform:
                     ep["timeout"] = int(body["timeout"])
                 if isinstance(body.get("workers"), dict):
                     ep.setdefault("workers", {}).update(body["workers"])
+                if isinstance(body.get("gpu"), dict):
+                    ep["gpu"] = body["gpu"]
                 return web.json_response(ep, status=200)
         return web.json_response({"error": "Not found"}, status=404)
 
@@ -497,6 +499,7 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     # --- STEP 2: Dynamic Volume Options + Create Volume ---
     vol_opts = await (await client.get("/api/remote/setup/options/volumes")).json()
     assert [d["id"] for d in vol_opts["datacenters"]] == ["EU-RO-1", "US-IL-1"]
+    assert vol_opts["default_data_center"] == "EU-RO-1"
     assert vol_opts["datacenters"][0]["network_volume_types"] == ["STANDARD", "HIGH_PERFORMANCE"]
     assert len(vol_opts["existing_volumes"]) == 1
 
@@ -535,6 +538,9 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
 
     # --- STEP 4: Dynamic Serverless GPU Pools (filtered by EU-RO-1, hourly + per-sec pricing) ---
     ep_opts = await (await client.get("/api/remote/setup/options/endpoints")).json()
+    # Sensible defaults replicate the public worker image + multi-pool failover set
+    assert ep_opts["default_worker_image"] == "ghcr.io/baig97/comfyui-remote-worker:latest"
+    assert ep_opts["defaults"]["gpu_pools"] == ["ADA_24", "AMPERE_24"]
     # Non-serverless entries (unknown, RTX 3070) must be excluded
     assert all(g["id"] not in ("unknown", "NVIDIA GeForce RTX 3070") for g in ep_opts["gpus"])
     pool_map = {p["pool"]: p for p in ep_opts["gpu_pools"]}
@@ -606,16 +612,22 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     assert f"RUNPOD_ENDPOINT_ID={st4['endpoint']['id']}" in env_text
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
 
-    # Live timer updates via PATCH /api/remote/setup/endpoint/settings
+    # Live timer & multi-GPU pool updates via PATCH /api/remote/setup/endpoint/settings
     bad_timers = await client.patch(
         "/api/remote/setup/endpoint/settings",
         json={"idle_timeout": 99999},
     )
     assert bad_timers.status == 400
 
+    bad_pools = await client.patch(
+        "/api/remote/setup/endpoint/settings",
+        json={"gpu_pools": []},
+    )
+    assert bad_pools.status == 400
+
     upd_resp = await client.patch(
         "/api/remote/setup/endpoint/settings",
-        json={"idle_timeout": 300, "execution_timeout": 1800},
+        json={"idle_timeout": 300, "execution_timeout": 1800, "gpu_pools": ["ADA_24", "AMPERE_24"]},
     )
     assert upd_resp.status == 200
     upd = await upd_resp.json()
@@ -623,6 +635,7 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     ep_step_after = next(s for s in upd["steps"] if s["id"] == "serverless_endpoint")
     assert ep_step_after["details"]["endpoint"]["idle_timeout"] == 300
     assert ep_step_after["details"]["endpoint"]["execution_timeout"] == 1800
+    assert ep_step_after["details"]["endpoint"]["gpu_pools"] == ["ADA_24", "AMPERE_24"]
     assert "COMFY_REMOTE_JOB_TIMEOUT_SECONDS=1800" in env_file.read_text(encoding="utf-8")
 
     # Deletion detection: even if RunPod's inference `/health` still returns 200

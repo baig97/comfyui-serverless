@@ -61,6 +61,11 @@ def map_legacy_folder(folder_name: str) -> str:
     return LEGACY_FOLDER_MAP.get(folder_name, folder_name)
 
 
+DEFAULT_WORKER_IMAGE: str = "ghcr.io/baig97/comfyui-remote-worker:latest"
+DEFAULT_VOLUME_REGION: str = "eu-ro-1"
+DEFAULT_GPU_POOLS: tuple[str, ...] = ("ADA_24", "AMPERE_24", "ADA_32_PRO")
+
+
 class RunPodConfig(BaseModel):
     api_key: str = Field(default="", description="RunPod Serverless API key")
     endpoint_id: str = Field(default="", description="RunPod Serverless Endpoint ID")
@@ -73,7 +78,7 @@ class RunPodConfig(BaseModel):
         description="RunPod Management REST API v2 base URL (catalog, volumes, endpoints)",
     )
     default_worker_image: str = Field(
-        default="",
+        default=DEFAULT_WORKER_IMAGE,
         description="Default Docker image suggested when creating a Serverless endpoint in the setup wizard",
     )
     request_timeout_seconds: float = Field(default=30.0, gt=0)
@@ -291,8 +296,9 @@ def load_config(
             rp_yaml.get("control_api_base_url", "https://api.runpod.io/v2"),
         ),
         "default_worker_image": _env_str(
-            "RUNPOD_WORKER_IMAGE", rp_yaml.get("default_worker_image", "")
-        ),
+            "RUNPOD_WORKER_IMAGE", rp_yaml.get("default_worker_image", DEFAULT_WORKER_IMAGE)
+        )
+        or DEFAULT_WORKER_IMAGE,
         "request_timeout_seconds": _env_float(
             "COMFY_REMOTE_REQUEST_TIMEOUT", rp_yaml.get("request_timeout_seconds", 30.0)
         ),

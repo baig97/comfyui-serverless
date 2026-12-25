@@ -23,7 +23,13 @@ from typing import Any, Awaitable, Callable
 
 from aiohttp import web
 
-from comfyui_remote.config import RemoteConfig, VolumeS3Config
+from comfyui_remote.config import (
+    DEFAULT_GPU_POOLS,
+    DEFAULT_VOLUME_REGION,
+    DEFAULT_WORKER_IMAGE,
+    RemoteConfig,
+    VolumeS3Config,
+)
 from comfyui_remote.metadata_sync import MetadataSyncService
 from comfyui_remote.runpod_client import RunPodClient, RunPodError
 from comfyui_remote.runpod_control import RunPodControlClient, build_serverless_gpu_pools
@@ -534,14 +540,33 @@ class SetupManager:
         cfg = self._get_config()
         datacenters = await control.list_datacenters()
         volumes = await control.list_network_volumes()
+        default_dc = (cfg.volume.region or DEFAULT_VOLUME_REGION).upper()
         return {
             "datacenters": datacenters,
             "existing_volumes": volumes,
             "suggested_name": cfg.volume.volume_name or "comfyui-models",
+            "default_data_center": default_dc,
             "default_size_gb": 50,
             "min_size_gb": 10,
             "max_size_gb": 4000,
         }
+
+    @staticmethod
+    def _select_default_gpu_pools(gpu_pools: list[dict[str, Any]]) -> list[str]:
+        """Choose a resilient multi-pool default (24-32 GB) available in the volume datacenter."""
+        compatible = [p for p in gpu_pools if p.get("available_in_volume_dc")]
+        if not compatible:
+            return []
+        avail_ids = {p["pool"] for p in compatible}
+        preferred = [pid for pid in DEFAULT_GPU_POOLS if pid in avail_ids]
+        if preferred:
+            return preferred
+        # Fallback for datacenters without ADA_24 / AMPERE_24 / ADA_32_PRO:
+        # prefer up to 2 compatible 24+ GB pools, else best available pools
+        vram24 = [p["pool"] for p in compatible if int(p.get("memory_gb") or 0) >= 24]
+        if vram24:
+            return vram24[:2]
+        return [p["pool"] for p in compatible[:2]]
 
     async def get_endpoint_options(self) -> dict[str, Any]:
         control = self._get_control()
@@ -550,8 +575,9 @@ class SetupManager:
         datacenters = await control.list_datacenters()
         endpoints = await control.list_endpoints()
 
-        vol_dc = cfg.volume.region.upper() if cfg.volume.region else ""
+        vol_dc = (cfg.volume.region or DEFAULT_VOLUME_REGION).upper()
         gpu_pools = build_serverless_gpu_pools(gpus, volume_data_center=vol_dc)
+        default_gpu_pools = self._select_default_gpu_pools(gpu_pools)
 
         # Keep filtered Serverless-eligible individual GPUs for backwards compatibility / details
         enriched_gpus = []
@@ -576,9 +602,10 @@ class SetupManager:
             "existing_endpoints": endpoints,
             "volume_id": cfg.volume.volume_id,
             "volume_data_center": vol_dc,
-            "default_worker_image": cfg.runpod.default_worker_image,
+            "default_worker_image": cfg.runpod.default_worker_image or DEFAULT_WORKER_IMAGE,
             "defaults": {
                 "name": "comfyui-remote-worker",
+                "gpu_pools": default_gpu_pools,
                 "min_workers": 0,
                 "max_workers": 1,
                 "idle_timeout": 120,
@@ -767,7 +794,9 @@ class SetupManager:
         return {"endpoint": ep, **status}
 
     async def apply_endpoint_settings(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Live-update Idle GPU Timer (`workers.idleTimeout`) and Request Timeout (`timeout`)."""
+        """Live-update Idle GPU Timer (`workers.idleTimeout`), Request Timeout (`timeout`),
+        and/or Serverless GPU Pools (`gpu.pools`).
+        """
         cfg = self._get_config()
         control = self._get_control()
         if not cfg.runpod.endpoint_id:
@@ -792,8 +821,22 @@ class SetupManager:
             env_updates["COMFY_REMOTE_JOB_TIMEOUT_SECONDS"] = str(exec_val)
             rp_updates["job_timeout_seconds"] = float(exec_val)
 
+        if "gpu_pools" in body and body["gpu_pools"] is not None:
+            raw_pools = body["gpu_pools"]
+            if isinstance(raw_pools, str):
+                raw_pools = [raw_pools]
+            if not isinstance(raw_pools, list):
+                raise ValueError("gpu_pools must be a list of RunPod GPU pool IDs.")
+            clean_pools = list(dict.fromkeys(str(p).strip() for p in raw_pools if str(p).strip()))
+            if not clean_pools:
+                raise ValueError("Select at least one GPU pool.")
+            gpu_count = int(body.get("gpu_count") or 1)
+            patch_payload["gpu"] = {"pools": clean_pools, "count": max(1, gpu_count)}
+
         if not patch_payload:
-            raise ValueError("Provide at least one setting to update (idle_timeout or execution_timeout).")
+            raise ValueError(
+                "Provide at least one setting to update (idle_timeout, execution_timeout, or gpu_pools)."
+            )
 
         updated_ep = await control.update_endpoint(cfg.runpod.endpoint_id, patch_payload)
         if env_updates:
