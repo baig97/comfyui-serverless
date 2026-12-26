@@ -2,27 +2,66 @@
 
 Run the official **ComfyUI Web Interface locally** on your machine while executing workflows on **RunPod Serverless GPUs** backed by a **persistent RunPod Network Volume**.
 
-- **\$0/hr idle GPU cost**: Edit graphs, browse models, upload inputs, manage saved workflows, and inspect generation history locally without waking a GPU worker.
+- **$0/hr idle GPU cost**: Edit graphs, browse models, upload inputs, manage saved workflows, and inspect generation history locally without waking a GPU worker.
 - **No ComfyUI fork to maintain**: Serves the official `comfyui-frontend-package` locally and bridges ComfyUI's exact HTTP + WebSocket protocol to RunPod Serverless (`/run`, `/stream`, `/cancel`) and RunPod's S3-compatible Network Volume API.
+- **Guided 5-Step Setup Wizard**: Start `comfyui-remote serve`, open `http://127.0.0.1:8188`, and follow the built-in wizard with sensible defaults (public worker image, `EU-RO-1`, multi-GPU failover pools, live RunPod Catalog API v2 options). Once set up, no dialogs appear—just a green **RunPod Ready** corner pill where you can edit GPU pools, Idle GPU Timer, and Request Timeout live.
+- **Direct-to-Volume Missing Models Downloads**: Clicking **Download** or **Download All** inside ComfyUI's native Missing Models panel pulls weights straight from Hugging Face / CivitAI onto `/runpod-volume/models/` at data centre speed (with HTTP `Range` resume and a live progress HUD) instead of saving gigabytes to your local `~/Downloads`.
 - **Live progress & latent previews**: The serverless worker streams ComfyUI's WebSocket events (`executing`, `progress_state`, `executed`, and binary preview frames) back through RunPod `/stream` to your local browser.
-- **Zero payload-limit headaches**: Input images/masks and generated outputs transfer directly via RunPod's Network Volume S3 API (bypassing RunPod's 10 MB `/run` payload limit).
-- **Guided UI Setup Wizard + Corner Status Pill**: Launch `comfyui-remote serve` right away — a built-in ComfyUI web extension checks your setup across 5 levels (RunPod API key → Network Volume → S3 credentials → Serverless GPU endpoint → Node schema sync), lets you select or create volumes & endpoints using live options fetched from RunPod's Catalog API v2 (zero hardcoded regions or GPUs), saves settings to `.env` (`0600`), and hot-reconfigures in place. Once configured, no dialogs appear—just a subtle green **RunPod Ready** corner badge.
-- **Native Custom Node Management & Auto-Install**: Implements ComfyUI-Manager v4 routes + live WebSocket install logs so ComfyUI's built-in **"Install Missing Custom Nodes"** dialog installs packs directly onto `/runpod-volume/runtime/`, hot-restarts remote ComfyUI, and syncs updated node schemas + custom JS extensions right into your browser (with optional hands-free auto-install on queue).
-- **Stateless multi-worker safe**: ComfyUI's SQLite assets system is disabled everywhere (`--disable-assets` / `"assets": false`), preventing cross-worker DB lock errors while preserving local persistent prompt history (`/api/history`, `/api/jobs`), saved workflows, settings, and PNG metadata.
+- **Native Custom Node Management**: Implements ComfyUI-Manager v4 routes + live WebSocket install logs so ComfyUI's built-in **"Install Missing Custom Nodes"** dialog installs packs directly onto `/runpod-volume/runtime/`, hot-restarts remote ComfyUI, and syncs updated node schemas + custom JS extensions right into your browser.
+- **Zero payload-limit headaches & stateless multi-worker safe**: Input images/masks and large outputs (like 50 MB `.glb` meshes or videos) transfer directly via RunPod's Network Volume S3 API. ComfyUI's SQLite assets system is disabled everywhere (`--disable-assets`) to prevent cross-worker DB lock errors while preserving local persistent prompt history (`/api/history`, `/api/jobs`), saved workflows, and settings.
+
+---
+
+## Quick Start (Guided Setup — Recommended)
+
+**Prerequisites:** Python 3.11+ and a [RunPod](https://www.runpod.io/) account. No local GPU, Docker build, or manual cloud provisioning required.
+
+### 1. Install & start the local server
+
+```bash
+git clone https://github.com/baig97/comfyui-serverless.git
+cd comfyui-serverless
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[templates]"
+comfyui-remote serve
+```
+
+### 2. Follow the in-browser Setup Wizard
+
+Open **http://127.0.0.1:8188** in your browser. The built-in Setup Wizard will walk you through 5 quick steps and save everything safely to `.env` (`0600` permissions) with live hot-reload:
+
+1. **RunPod API Key** — Create a key in **RunPod Console → Settings → API Keys** (with Read/Write access for Network Volumes & Serverless) and paste it in.
+2. **Persistent Network Volume** — Select an existing volume or create a new one right from the dialog (defaults to `EU-RO-1` with live datacenter stock and pricing from RunPod).
+3. **Volume S3 Credentials** — Generate an S3 key pair in **RunPod Console → Settings → S3 API Keys** and paste it in so browsing models and loading outputs runs at $0 GPU cost.
+4. **Serverless GPU Endpoint** — Select an existing endpoint or create one with sensible defaults already pre-filled:
+   - **Worker Docker Image:** `ghcr.io/baig97/comfyui-remote-worker:latest` (public prebuilt image)
+   - **GPU Pools:** Multi-pool 24–32 GB failover set (`ADA_24`, `AMPERE_24`, `ADA_32_PRO` filtered to your volume's datacenter) so capacity dips automatically spill over
+   - **Min Workers:** `0` ($0 idle cost), **Idle GPU Timer:** `120s`, **Request Timeout:** `1200s`
+5. **Initial Node Sync** — Click **Run Initial Introspection (GPU)** once to snapshot the worker's node catalog onto `/runpod-volume/_meta/`. *(Every future startup syncs via S3 in ~1–2 seconds at $0 GPU.)*
+
+Once complete, you'll see a green **RunPod Ready** pill in the bottom-right corner. Click it anytime to edit your active GPU pools or adjust the **Idle GPU Timer** and **Request Timeout** live.
+
+### 3. Import a workflow & run
+
+Drag in any ComfyUI workflow JSON:
+- **Missing models?** Click **Download** / **Download All** in ComfyUI's native Missing Models panel to pull them straight onto your RunPod Network Volume.
+- **Missing custom nodes?** Click **Install** in ComfyUI's native Manager dialog to install them onto `/runpod-volume/runtime/`.
+- Hit **Run** — a Serverless GPU wakes up, streams live progress and previews to your browser, writes finished outputs to your volume, and sleeps back to $0 when idle.
 
 ---
 
 ## Architecture
 
 ```text
-Browser (ComfyUI Web UI)
-   │  HTTP (/api/*) + WebSocket (/ws)
+Browser (ComfyUI Web UI on localhost:8188)
+   │  HTTP (/api/*) + WebSocket (/ws) + window.__comfyDesktop2 bridge
    ▼
-comfyui-remote (Local Proxy on 127.0.0.1:8188)
+comfyui-remote (Local Proxy)
    ├── Serves official `comfyui-frontend-package` + templates + docs
    ├── Stores local settings, workflows (`userdata/`), and history (`state.db`)
-   ├── Lists models & syncs inputs/outputs via RunPod Network Volume S3 API (0 GPU)
-   └── Dispatches prompts via RunPod Serverless `/run` + `/stream` + `/cancel`
+   ├── Lists models & syncs inputs/outputs via RunPod Network Volume S3 API ($0 GPU)
+   └── Dispatches prompts & downloads via RunPod Serverless `/run` + `/stream` + `/cancel`
            │                                                │
            ▼                                                ▼
    RunPod Serverless Worker                     RunPod Network Volume
@@ -35,13 +74,15 @@ comfyui-remote (Local Proxy on 127.0.0.1:8188)
 
 ---
 
-## Quick Start
+## Manual Setup (Self-Hosted / Custom Docker Image)
 
-### 1. Create a RunPod Persistent Network Volume & S3 API Key
+Prefer to configure RunPod resources manually, use your own `.env`, or build a custom worker image with baked-in nodes? Follow the steps below instead of the guided wizard.
 
-1. In the **RunPod Console**, create a **Network Volume** in a datacenter that supports RunPod's S3-compatible API (e.g., `EU-RO-1`, `US-IL-1`, `US-CA-2`). Note the **Volume ID** and **Region**.
+### 1. Create a Network Volume & S3 API Key in RunPod Console
+
+1. Create a **Network Volume** in a datacenter supporting RunPod's S3 API (e.g., `EU-RO-1`, `US-IL-1`, `US-CA-2`) and note its **Volume ID** and **Region**.
 2. Go to **Settings → S3 API Keys** and generate an S3 Access Key & Secret Key.
-3. Upload your models into standard ComfyUI subfolders on the volume (using `runpodctl`, `aws s3`, or a temporary pod):
+3. *(Optional)* Pre-populate models in standard ComfyUI folders on the volume (or let ComfyUI's Missing Models UI download them directly onto the volume later):
    ```text
    /models/checkpoints/
    /models/loras/
@@ -49,7 +90,8 @@ comfyui-remote (Local Proxy on 127.0.0.1:8188)
    /models/diffusion_models/   (or /models/unet/)
    /models/text_encoders/      (or /models/clip/)
    /models/controlnet/
-   /models/embeddings/
+   /models/background_removal/
+   /models/geometry_estimation/
    /models/upscale_models/
    ```
    Example using `aws` CLI:
@@ -58,58 +100,36 @@ comfyui-remote (Local Proxy on 127.0.0.1:8188)
      flux1-dev.safetensors s3://<YOUR_VOLUME_ID>/models/checkpoints/flux1-dev.safetensors
    ```
 
-### 2. Build & Deploy the RunPod Serverless Worker
+### 2. Deploy a Serverless Endpoint (Prebuilt or Custom Docker Image)
+
+You can use the public prebuilt image **`ghcr.io/baig97/comfyui-remote-worker:latest`**, or build and push your own:
 
 1. *(Optional)* Copy [`worker/custom_nodes.txt.example`](worker/custom_nodes.txt.example) to `worker/custom_nodes.txt` and list any custom node git repositories you want baked into the container image.
-2. Build and push the Docker image to Docker Hub or GHCR:
+2. Build and push to Docker Hub or GHCR:
    ```bash
-   docker build -f worker/Dockerfile -t <your-dockerhub-user>/comfyui-remote-worker:latest .
-   docker push <your-dockerhub-user>/comfyui-remote-worker:latest
+   docker build -f worker/Dockerfile -t <your-user>/comfyui-remote-worker:latest .
+   docker push <your-user>/comfyui-remote-worker:latest
    ```
-3. In the **RunPod Console → Serverless → New Endpoint**:
-   - **Container Image**: `<your-dockerhub-user>/comfyui-remote-worker:latest`
-   - **Network Volume**: Attach the Network Volume you created in Step 1 (RunPod mounts it at `/runpod-volume`)
-   - **GPU**: Choose your target GPU (e.g., RTX 4090, L40S, A100)
-   - **Active Workers**: `0` (for \$0 idle cost)
-   - **Max Workers**: `1` or more (scales automatically for parallel batches)
-   - **Idle Timeout**: `60`–`180` seconds recommended (keeps models warm in VRAM while you iterate)
-   - **Execution Timeout**: `600` seconds (or higher for long video workflows)
-   - Note the **Endpoint ID** and your **RunPod API Key**.
+3. In **RunPod Console → Serverless → New Endpoint**:
+   - **Container Image:** `ghcr.io/baig97/comfyui-remote-worker:latest` (or your custom image)
+   - **Network Volume:** Attach your Network Volume (mounted at `/runpod-volume`)
+   - **GPU Pools:** Select multiple compatible 24–32 GB pools in your volume's datacenter (e.g., `ADA_24`, `AMPERE_24`, `ADA_32_PRO`) for automatic failover
+   - **Active Workers:** `0` ($0 idle cost) · **Max Workers:** `1`+
+   - **Idle Timeout:** `120`s recommended · **Execution Timeout:** `1200`s (for heavy 3D/video pipelines)
 
-### 3. Install & Launch (Automatic UI Setup or Manual `.env`)
+### 3. Configure `.env`, Introspect & Launch
 
 ```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[templates]"
-comfyui-remote serve
+cp .env.example .env
+# Fill in RUNPOD_API_KEY, RUNPOD_ENDPOINT_ID, RUNPOD_S3_ACCESS_KEY,
+# RUNPOD_S3_SECRET_KEY, RUNPOD_VOLUME_ID, and RUNPOD_VOLUME_REGION
+
+comfyui-remote doctor       # Verify S3 volume access & RunPod endpoint health
+comfyui-remote introspect   # One-time worker snapshot of /object_info -> /_meta/
+comfyui-remote serve        # Launch local UI at http://127.0.0.1:8188
 ```
 
-Open **http://127.0.0.1:8188**:
-
-* **Automatic Guided Setup (Recommended):** If any configuration is missing (API key, Network Volume, S3 keys, Serverless endpoint, or initial node sync), ComfyUI Remote automatically opens a step-by-step **Setup Wizard** directly inside ComfyUI. You can select existing resources or create new Network Volumes and Serverless endpoints using live datacenters, storage tiers, and GPU pools pulled from RunPod REST API v2. Settings are saved atomically to `.env` (`0600`) and hot-reloaded with no server restart.
-* **Manual Setup:** Copy `.env.example` to `.env`, fill in your RunPod credentials (`RUNPOD_API_KEY`, `RUNPOD_ENDPOINT_ID`, `RUNPOD_S3_ACCESS_KEY`, `RUNPOD_S3_SECRET_KEY`, `RUNPOD_VOLUME_ID`, `RUNPOD_VOLUME_REGION`), and launch `comfyui-remote serve`. When all 5 checks pass, no setup dialog appears—only a green **RunPod Ready** status pill in the bottom-right corner.
-
-### 4. Verify & Run Initial Introspection
-
-Check connectivity to both your Network Volume S3 API and RunPod Serverless endpoint:
-```bash
-comfyui-remote doctor
-```
-
-Run a one-time **introspection** job to extract your worker's full `/object_info` (including baked custom nodes) and custom node frontend JS extensions onto `/runpod-volume/_meta/`:
-```bash
-comfyui-remote introspect
-```
-*(You only need to re-run `comfyui-remote introspect` when you rebuild the worker image with new/updated custom nodes. Adding new models to the Network Volume is picked up automatically via S3 without waking a GPU!)*
-
-### 5. Launch the Local Web UI
-
-```bash
-comfyui-remote serve
-```
-
-Open **http://127.0.0.1:8188** in your browser.
+When all 5 checks pass, no setup dialog appears—only the green **RunPod Ready** status pill in the bottom-right corner.
 
 ---
 
@@ -121,7 +141,7 @@ Open **http://127.0.0.1:8188** in your browser.
 | `comfyui-remote sync` | Pull `_meta/` bundle & refresh live model listings via S3 | No |
 | `comfyui-remote models [folder]` | List models on your Network Volume (e.g. `checkpoints`, `loras`) | No |
 | `comfyui-remote doctor` | Validate local config, S3 volume access, and RunPod endpoint health | No |
-| `comfyui-remote introspect [--timeout 180]` | Run a worker introspection job to rebuild `_meta/` after custom node updates | Yes (once) |
+| `comfyui-remote introspect [--timeout 360]` | Run a worker introspection job to rebuild `_meta/` after custom node updates | Yes (once) |
 | `comfyui-remote nodes list` | List installed custom node packs on the Network Volume | No |
 | `comfyui-remote nodes install <pack-or-git-url>` | Install a Registry pack or git repo onto `/runpod-volume/runtime/` | Yes |
 | `comfyui-remote nodes uninstall/enable/disable <id>` | Remove or toggle a runtime custom node pack | Yes |
@@ -157,7 +177,7 @@ For custom node model dropdown overrides or multiple profiles, pass `--config my
 runpod:
   endpoint_id: "your-endpoint-id"
   stream_poll_interval: 0.5
-  job_timeout_seconds: 600
+  job_timeout_seconds: 1200
 volume:
   volume_id: "your-volume-id"
   region: "eu-ro-1"
@@ -181,15 +201,16 @@ pytest -v
 ```
 
 The test suite covers:
-- Configuration loading & S3 endpoint derivation (`tests/test_config.py`)
+- Configuration loading, defaults & S3 endpoint derivation (`tests/test_config.py`)
 - S3 pagination, error handling, & local volume storage (`tests/test_storage.py`)
-- Live model patching (V1/V3 schemas) & tar-slip extension bundle protection (`tests/test_metadata_sync.py`)
+- Live model patching (V1/V3 schemas, ComfyUI 0.50+ loaders) & tar-slip extension bundle protection (`tests/test_metadata_sync.py`)
+- Direct-to-volume model downloads, HTTP `Range` `.part` resume, SSE progress & `window.__comfyDesktop2` bridge (`tests/test_model_downloader.py`)
 - User data, settings, workflows, path traversal & XSS defenses (`tests/test_user_data.py`)
 - Image/mask uploads, deduplication, S3 cache-miss `/view`, preview transcoding & channels (`tests/test_media.py`)
 - Persistent local history & `/api/jobs` filtering/sorting/pagination (`tests/test_state_and_jobs.py`)
 - RunPod HTTP client retries, auth errors & cancellation (`tests/test_runpod_client.py`)
 - Serverless `worker/handler.py` streaming, binary previews, timeout interrupts & introspection (`tests/test_worker_handler.py`)
-- End-to-end integration with real `comfyui-frontend-package`, WebSockets, live previews, output sync, restart persistence, cancellation, validation errors & CSRF protection (`tests/test_e2e_server.py`)
+- End-to-end integration with real `comfyui-frontend-package`, WebSockets, live previews, cold-start-aware execution timeout, output sync, restart persistence, cancellation, validation errors & CSRF protection (`tests/test_e2e_server.py`)
 - Custom node Manager v4 UI routes, live WS install logs, multi-worker revision hot-restarts, requirements filtering & opt-in auto-install (`tests/test_node_manager.py`)
-- 5-step Setup Checklist, RunPod Management API v2 dynamic catalog/provisioning, `.env` `0600` persistence, live hot-reconfigure & `setup_wizard.js` extension (`tests/test_setup_wizard.py`)
+- 5-step Setup Checklist, RunPod Management API v2 dynamic catalog/provisioning, multi-GPU defaults, live GPU pool & timer editing, `.env` `0600` persistence & `setup_wizard.js` extension (`tests/test_setup_wizard.py`)
 - CLI commands (`tests/test_cli.py`)
