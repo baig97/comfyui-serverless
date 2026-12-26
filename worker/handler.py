@@ -750,6 +750,7 @@ class ComfyWorkerBridge:
                     install_py = target_dir / "install.py"
                     if run_install_script and install_py.is_file():
                         yield {"kind": "log", "line": f"Running {dir_name}/install.py..."}
+                        self.runtime_site_packages_dir.mkdir(parents=True, exist_ok=True)
                         env = os.environ.copy()
                         existing_pp = env.get("PYTHONPATH", "")
                         env["PYTHONPATH"] = (
@@ -757,6 +758,13 @@ class ComfyWorkerBridge:
                             if existing_pp
                             else str(self.runtime_site_packages_dir)
                         )
+                        env["PIP_TARGET"] = str(self.runtime_site_packages_dir)
+                        env["PIP_UPGRADE_STRATEGY"] = "only-if-needed"
+                        if (
+                            self.constraints_file.is_file()
+                            and self.constraints_file.stat().st_size > 0
+                        ):
+                            env["PIP_CONSTRAINT"] = str(self.constraints_file)
                         exit_code = 0
                         async for kind, val in self._stream_subprocess(
                             [sys.executable, str(install_py)], cwd=target_dir, env=env, timeout=180.0

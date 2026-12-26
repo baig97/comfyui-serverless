@@ -636,3 +636,103 @@ server:
     exported = export_file.read_text(encoding="utf-8")
     assert "https://github.com/org/pack-enabled.git" in exported
     assert "pack-disabled" not in exported
+
+
+@pytest.mark.asyncio
+async def test_worker_install_script_uses_persistent_pip_target_and_constraints(
+    tmp_path: Path,
+    aiohttp_server: Any,
+) -> None:
+    """`install.py` must target `/runpod-volume/runtime/site-packages` with base constraints."""
+    vol_root = tmp_path / "vol"
+    baked_dir = tmp_path / "baked_custom_nodes"
+    baked_dir.mkdir(parents=True)
+    constraints = tmp_path / "base-constraints.txt"
+    constraints.write_text("torch==2.7.0\nnumpy==2.1.0\n", encoding="utf-8")
+
+    # Build a fake registry zip containing only `__init__.py` and `install.py`
+    env_dump = tmp_path / "install_env.json"
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("script-pack/__init__.py", "NODE_CLASS_MAPPINGS = {}\n")
+        zf.writestr(
+            "script-pack/install.py",
+            f"import json, os, pathlib\n"
+            f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps({{\n"
+            f"  'PYTHONPATH': os.environ.get('PYTHONPATH'),\n"
+            f"  'PIP_TARGET': os.environ.get('PIP_TARGET'),\n"
+            f"  'PIP_UPGRADE_STRATEGY': os.environ.get('PIP_UPGRADE_STRATEGY'),\n"
+            f"  'PIP_CONSTRAINT': os.environ.get('PIP_CONSTRAINT'),\n"
+            f"}}), encoding='utf-8')\n",
+        )
+    zip_bytes = buf.getvalue()
+
+    reg_app = web.Application()
+    reg_srv_ref: dict[str, str] = {}
+
+    async def handle_node_install(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "version": "1.0.0",
+                "repository": "https://github.com/org/script-pack.git",
+                "downloadUrl": f"{reg_srv_ref['base']}/dl/script-pack.zip",
+            }
+        )
+
+    async def handle_dl(request: web.Request) -> web.Response:
+        return web.Response(body=zip_bytes, content_type="application/zip")
+
+    reg_app.router.add_get("/nodes/script-pack/install", handle_node_install)
+    reg_app.router.add_get("/dl/script-pack.zip", handle_dl)
+    reg_srv = await aiohttp_server(reg_app)
+    reg_srv_ref["base"] = f"http://{reg_srv.host}:{reg_srv.port}"
+
+    async def _json_ok(payload: Any):
+        async def _handler(request: web.Request) -> web.Response:
+            return web.json_response(payload)
+
+        return _handler
+
+    comfy_app = web.Application()
+    comfy_app.router.add_get("/object_info", await _json_ok({}))
+    comfy_app.router.add_get("/extensions", await _json_ok([]))
+    comfy_app.router.add_get("/embeddings", await _json_ok([]))
+    comfy_app.router.add_get("/i18n", await _json_ok({}))
+    comfy_app.router.add_get("/workflow_templates", await _json_ok({}))
+    comfy_app.router.add_get("/node_replacements", await _json_ok({}))
+    comfy_app.router.add_get("/global_subgraphs", await _json_ok({}))
+    comfy_app.router.add_get("/models", await _json_ok([]))
+    comfy_app.router.add_get(
+        "/system_stats",
+        await _json_ok({"system": {"comfyui_version": "0.50.0"}, "devices": []}),
+    )
+    comfy_srv = await aiohttp_server(comfy_app)
+
+    async def _noop_restart() -> None:
+        return None
+
+    worker = worker_handler.ComfyWorkerBridge(
+        comfy_url=f"http://{comfy_srv.host}:{comfy_srv.port}",
+        volume_root=vol_root,
+        on_restart_comfyui=_noop_restart,
+        baked_custom_nodes_dir=baked_dir,
+        registry_url=reg_srv_ref["base"],
+        constraints_file=constraints,
+    )
+
+    chunks = [
+        c
+        async for c in worker.manage_nodes(
+            {"action": "install", "params": {"id": "script-pack", "selected_version": "1.0.0"}}
+        )
+    ]
+    assert chunks[-1]["kind"] == "manage_complete"
+    assert chunks[-1]["success"] is True
+
+    expected_site_packages = str(vol_root / "runtime" / "site-packages")
+    assert (vol_root / "runtime" / "site-packages").is_dir()
+    captured = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert expected_site_packages in (captured["PYTHONPATH"] or "").split(":")
+    assert captured["PIP_TARGET"] == expected_site_packages
+    assert captured["PIP_UPGRADE_STRATEGY"] == "only-if-needed"
+    assert captured["PIP_CONSTRAINT"] == str(constraints)
