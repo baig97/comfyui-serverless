@@ -18,6 +18,7 @@ venv/
 *.local.yml
 *.log
 .comfyui_remote_data/
+local_extensions/
 *.db
 *.db-wal
 *.db-shm
