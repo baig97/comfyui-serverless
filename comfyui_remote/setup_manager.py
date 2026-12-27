@@ -13,6 +13,7 @@ atomic `.env` persistence (`0600`), and live server reconfiguration without rest
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -30,6 +31,7 @@ from comfyui_remote.config import (
     RemoteConfig,
     VolumeS3Config,
 )
+from comfyui_remote.image_check import GhcrImageChecker, parse_ghcr_image, short_digest
 from comfyui_remote.metadata_sync import MetadataSyncService
 from comfyui_remote.runpod_client import RunPodClient, RunPodError
 from comfyui_remote.runpod_control import RunPodControlClient, build_serverless_gpu_pools
@@ -157,6 +159,7 @@ class SetupManager:
         on_reconfigure: Callable[[dict[str, Any]], Awaitable[None]],
         on_soft_reboot: Callable[[], Awaitable[None]] | None = None,
         storage_probe_factory: Callable[[VolumeS3Config], StorageBackend] | None = None,
+        image_checker: GhcrImageChecker | None = None,
     ) -> None:
         self._get_config = get_config
         self._get_storage = get_storage
@@ -166,6 +169,7 @@ class SetupManager:
         self._on_reconfigure = on_reconfigure
         self._on_soft_reboot = on_soft_reboot
         self._storage_probe_factory = storage_probe_factory or RunPodS3Storage
+        self._image_checker = image_checker or GhcrImageChecker()
         self._introspect_progress: dict[str, Any] = {
             "active": False,
             "action": None,
@@ -179,6 +183,130 @@ class SetupManager:
             "started_at": None,
             "elapsed_seconds": 0.0,
             "workers": None,
+        }
+
+    async def close(self) -> None:
+        await self._image_checker.close()
+
+    def _image_state_path(self) -> Path:
+        return self._get_config().server.data_dir / "endpoint_image.json"
+
+    def _read_endpoint_image_state(self, endpoint_id: str) -> dict[str, Any] | None:
+        path = self._image_state_path()
+        if not endpoint_id or not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get(endpoint_id), dict):
+                return dict(data[endpoint_id])
+        except Exception as exc:
+            logger.debug("Could not read %s: %s", path, exc)
+        return None
+
+    def _record_endpoint_image_state(
+        self,
+        *,
+        endpoint_id: str,
+        image: str,
+        repository: str,
+        tag: str,
+        digest: str,
+    ) -> None:
+        if not endpoint_id or not digest:
+            return
+        path = self._image_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+            except Exception:
+                existing = {}
+        existing[endpoint_id] = {
+            "image": image,
+            "repository": repository,
+            "tag": tag,
+            "digest": digest,
+            "updated_at": int(time.time()),
+        }
+        try:
+            path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        except OSError as exc:
+            logger.warning("Failed writing %s: %s", path, exc)
+
+    async def _evaluate_image_update(
+        self,
+        *,
+        cfg: RemoteConfig,
+        ep_match: dict[str, Any] | None,
+        local_vol_mode: bool,
+        endpoint_ok: bool,
+        force_check: bool = False,
+    ) -> dict[str, Any]:
+        skipped: dict[str, Any] = {
+            "status": "skipped",
+            "needs_prompt": False,
+            "repository": None,
+            "tag": None,
+            "current_image": None,
+            "deployed_digest": None,
+            "deployed_short": None,
+            "latest_digest": None,
+            "latest_short": None,
+            "pinned_target_image": None,
+            "endpoint_id": cfg.runpod.endpoint_id or None,
+        }
+        if local_vol_mode or not endpoint_ok or not cfg.runpod.endpoint_id:
+            return skipped
+
+        ep_image = str((ep_match or {}).get("image") or cfg.runpod.default_worker_image or "").strip()
+        parsed = parse_ghcr_image(ep_image)
+        if parsed is None:
+            return {**skipped, "current_image": ep_image or None}
+
+        saved = self._read_endpoint_image_state(cfg.runpod.endpoint_id) or {}
+        track_tag = parsed.tag or str(saved.get("tag") or "latest")
+        deployed_digest = parsed.pinned_digest or (
+            str(saved.get("digest")).strip().lower() if saved.get("digest") else None
+        )
+
+        latest_digest = await self._image_checker.fetch_latest_digest(
+            parsed.repository, track_tag, force=force_check
+        )
+        if not latest_digest:
+            return {
+                **skipped,
+                "repository": parsed.base_ref,
+                "tag": track_tag,
+                "current_image": ep_image,
+                "deployed_digest": deployed_digest,
+                "deployed_short": short_digest(deployed_digest),
+            }
+
+        if deployed_digest and deployed_digest == latest_digest:
+            status = "up_to_date"
+            needs_prompt = False
+        elif deployed_digest:
+            status = "update_available"
+            needs_prompt = True
+        else:
+            status = "unpinned"
+            needs_prompt = True
+
+        return {
+            "status": status,
+            "needs_prompt": needs_prompt,
+            "repository": parsed.base_ref,
+            "tag": track_tag,
+            "current_image": ep_image,
+            "deployed_digest": deployed_digest,
+            "deployed_short": short_digest(deployed_digest),
+            "latest_digest": latest_digest,
+            "latest_short": short_digest(latest_digest),
+            "pinned_target_image": parsed.pinned_ref(latest_digest),
+            "endpoint_id": cfg.runpod.endpoint_id,
         }
 
     def _safe_config_summary(self) -> dict[str, Any]:
@@ -200,7 +328,7 @@ class SetupManager:
             "env_file": str(cfg.server.env_file_path),
         }
 
-    async def evaluate_status(self) -> dict[str, Any]:
+    async def evaluate_status(self, *, force_image_check: bool = False) -> dict[str, Any]:
         """Run all 5 setup checks in dependency order and return a structured checklist."""
         cfg = self._get_config()
         storage = self._get_storage()
@@ -526,6 +654,15 @@ class SetupManager:
             ep_match=ep_match,
         )
 
+        # --- GHCR Worker Image Digest Check ---
+        image_update = await self._evaluate_image_update(
+            cfg=cfg,
+            ep_match=ep_match,
+            local_vol_mode=local_vol_mode,
+            endpoint_ok=endpoint_ok,
+            force_check=force_image_check,
+        )
+
         # --- Level 5: Worker Node Schema Sync ---
         meta_ok = False
         binding = metadata.get_source_binding() or {}
@@ -603,6 +740,7 @@ class SetupManager:
             "total_steps": len(steps),
             "steps": steps,
             "drift": drift,
+            "image_update": image_update,
             "config": self._safe_config_summary(),
         }
 
@@ -959,9 +1097,22 @@ class SetupManager:
             if not (60 <= exec_timeout <= 7200):
                 raise ValueError("execution_timeout must be between 60 and 7200 seconds.")
 
+            # If using a public GHCR tag (e.g. `:latest`), pin the resolved digest on creation
+            # so RunPod itself becomes the authoritative source of truth for future updates.
+            deploy_image = image
+            parsed_img = parse_ghcr_image(image)
+            resolved_digest: str | None = parsed_img.pinned_digest if parsed_img else None
+            if parsed_img is not None and not parsed_img.pinned_digest:
+                live_digest = await self._image_checker.fetch_latest_digest(
+                    parsed_img.repository, parsed_img.tag, force=True
+                )
+                if live_digest:
+                    deploy_image = parsed_img.pinned_ref(live_digest)
+                    resolved_digest = live_digest
+
             ep = await control.create_endpoint(
                 name=name,
-                image=image,
+                image=deploy_image,
                 gpu_pools=gpu_pools,
                 network_volume_id=str(body.get("network_volume_id") or cfg.volume.volume_id or "") or None,
                 data_center_ids=dcs,
@@ -973,6 +1124,14 @@ class SetupManager:
                 gpu_count=int(body.get("gpu_count", 1)),
                 flashboot=str(body.get("flashboot") or "FLASHBOOT").strip() or "FLASHBOOT",
             )
+            if parsed_img is not None and resolved_digest and ep.get("id"):
+                self._record_endpoint_image_state(
+                    endpoint_id=ep["id"],
+                    image=deploy_image,
+                    repository=parsed_img.repository,
+                    tag=parsed_img.tag,
+                    digest=resolved_digest,
+                )
             env_updates = {
                 "RUNPOD_ENDPOINT_ID": ep["id"],
                 "RUNPOD_WORKER_IMAGE": image,
@@ -1267,12 +1426,83 @@ class SetupManager:
             **status,
         }
 
+    async def roll_endpoint_image(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Trigger a RunPod Serverless rolling update pinned to the latest GHCR image digest."""
+        cfg = self._get_config()
+        control = self._get_control()
+        if not cfg.runpod.endpoint_id:
+            raise ValueError("No RunPod Serverless endpoint is configured yet.")
+
+        ep_match: dict[str, Any] | None = None
+        for ep in await control.list_endpoints():
+            if ep["id"] == cfg.runpod.endpoint_id:
+                ep_match = ep
+                break
+        if ep_match is None:
+            raise ValueError(f"Endpoint '{cfg.runpod.endpoint_id}' was not found on your RunPod account.")
+
+        saved = self._read_endpoint_image_state(cfg.runpod.endpoint_id) or {}
+        payload = body or {}
+        raw_image = str(
+            payload.get("image") or ep_match.get("image") or cfg.runpod.default_worker_image or ""
+        ).strip()
+        parsed = parse_ghcr_image(raw_image)
+        if parsed is None:
+            raise ValueError(
+                f"Automatic rolling update currently supports public ghcr.io images (got '{raw_image}')."
+            )
+
+        target_tag = str(payload.get("tag") or saved.get("tag") or parsed.tag or "latest").strip()
+        latest_digest = await self._image_checker.fetch_latest_digest(
+            parsed.repository, target_tag, force=True
+        )
+        if not latest_digest:
+            raise RuntimeError(
+                f"Could not fetch latest manifest digest for '{parsed.base_ref}:{target_tag}' from GHCR."
+            )
+
+        pinned_image = parsed.pinned_ref(latest_digest)
+        await control.update_endpoint(cfg.runpod.endpoint_id, {"image": pinned_image})
+        self._record_endpoint_image_state(
+            endpoint_id=cfg.runpod.endpoint_id,
+            image=pinned_image,
+            repository=parsed.repository,
+            tag=target_tag,
+            digest=latest_digest,
+        )
+        status = await self.evaluate_status(force_image_check=False)
+        return {
+            "updated": True,
+            "endpoint_id": cfg.runpod.endpoint_id,
+            "image": pinned_image,
+            "digest": latest_digest,
+            "short_digest": short_digest(latest_digest),
+            **status,
+        }
+
     # --- Route registration ---
 
     def add_routes(self, routes: web.RouteTableDef) -> None:
         @routes.get("/remote/setup/status")
         async def setup_status(request: web.Request) -> web.Response:
-            return web.json_response(await self.evaluate_status())
+            force_img = request.rel_url.query.get("check_image", "").lower() in ("1", "true", "yes")
+            return web.json_response(await self.evaluate_status(force_image_check=force_img))
+
+        @routes.post("/remote/setup/endpoint/update-image")
+        async def update_endpoint_image(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            try:
+                res = await self.roll_endpoint_image(body if isinstance(body, dict) else {})
+                return web.json_response(res)
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+            except RuntimeError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+            except RunPodError as exc:
+                return web.json_response({"error": str(exc)}, status=502)
 
         @routes.post("/remote/setup/reset-deployment")
         async def reset_deployment(request: web.Request) -> web.Response:

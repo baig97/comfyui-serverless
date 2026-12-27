@@ -505,6 +505,7 @@ class ComfyRemoteServer:
         self.log_subscribers.clear()
         await self.runpod.close()
         await self.control.close()
+        await self.setup_manager.close()
         self.history_store.close()
         logging.getLogger("comfyui_remote").removeHandler(self.log_handler)
 

@@ -634,6 +634,7 @@ class RemoteSetupUI {
     this.editingOverviewPools = false;
     this.overviewSelectedPools = new Set();
     this.driftDismissed = false;
+    this.imageUpdateDismissed = false;
     this.localExtensions = null;
     this.selectedLocalExts = new Set();
     this.localExtResults = null;
@@ -672,11 +673,14 @@ class RemoteSetupUI {
     if (!this.pillEl || !this.status) return;
     const { ready, completed_count, total_steps } = this.status;
     if (ready) {
-      const pending = Number(this.localExtensions?.pending_count || 0);
-      if (pending > 0) {
-        const lbl = pending === 1 ? "1 ext update" : `${pending} ext updates`;
-        this.pillEl.innerHTML = `<span class="cr-dot cr-dot-warn"></span><span>RunPod Ready · ${lbl}</span>`;
-        this.pillEl.title = "Local extension(s) available to install or update on RunPod.";
+      const pendingExt = Number(this.localExtensions?.pending_count || 0);
+      const hasImgUpdate = this.status.image_update?.status === "update_available";
+      if (hasImgUpdate || pendingExt > 0) {
+        const parts = [];
+        if (hasImgUpdate) parts.push("image update");
+        if (pendingExt > 0) parts.push(pendingExt === 1 ? "1 ext update" : `${pendingExt} ext updates`);
+        this.pillEl.innerHTML = `<span class="cr-dot cr-dot-warn"></span><span>RunPod Ready · ${parts.join(", ")}</span>`;
+        this.pillEl.title = "Updates available for your RunPod deployment. Click to review.";
       } else {
         this.pillEl.innerHTML = `<span class="cr-dot cr-dot-ok"></span><span>RunPod Ready</span>`;
         this.pillEl.title = "ComfyUI Remote is ready. Click for status & settings.";
@@ -719,15 +723,24 @@ class RemoteSetupUI {
         await this.refreshLocalExtensions();
       }
       this.updatePill();
-      if (!this.status.ready || (!this.driftDismissed && this.status.drift?.detected)) {
+      const needsImgPrompt =
+        !this.imageUpdateDismissed && Boolean(this.status.image_update?.needs_prompt);
+      if (!this.status.ready || (!this.driftDismissed && this.status.drift?.detected) || needsImgPrompt) {
         this.activeStep =
           !this.driftDismissed && this.status.drift?.detected
             ? "__drift__"
-            : this.status.current_step || this.status.steps[0]?.id;
+            : !this.status.ready
+              ? this.status.current_step || this.status.steps[0]?.id
+              : "__image_update__";
         if (autoOpenIfIncomplete && !this.modalOpen) {
           await this.openModal();
         }
-      } else if (this.modalOpen && this.activeStep !== "__overview__" && this.activeStep !== "__local_exts__") {
+      } else if (
+        this.modalOpen &&
+        this.activeStep !== "__overview__" &&
+        this.activeStep !== "__local_exts__" &&
+        this.activeStep !== "__image_update__"
+      ) {
         // Setup just finished cleanly! Check for local dev extensions before closing.
         const le = await this.refreshLocalExtensions();
         if (le && Number(le.pending_count || 0) > 0) {
@@ -760,6 +773,8 @@ class RemoteSetupUI {
       this.activeStep = stepOverride;
     } else if (!this.driftDismissed && this.status?.drift?.detected) {
       this.activeStep = "__drift__";
+    } else if (this.status?.ready && !this.imageUpdateDismissed && this.status?.image_update?.needs_prompt) {
+      this.activeStep = "__image_update__";
     } else if (this.status?.ready) {
       this.activeStep = "__overview__";
       await this.refreshLocalExtensions();
@@ -858,19 +873,23 @@ class RemoteSetupUI {
     const title =
       this.activeStep === "__overview__"
         ? "ComfyUI Remote Status"
-        : this.activeStep === "__local_exts__"
-          ? "Local Extensions Available"
-          : this.activeStep === "__drift__"
-            ? "Deployment Mismatch Detected"
-            : "ComfyUI Remote Setup";
+        : this.activeStep === "__image_update__"
+          ? "Worker Image Update"
+          : this.activeStep === "__local_exts__"
+            ? "Local Extensions Available"
+            : this.activeStep === "__drift__"
+              ? "Deployment Mismatch Detected"
+              : "ComfyUI Remote Setup";
     const subtitle =
       this.activeStep === "__drift__"
         ? "Your local cache or deployment IDs don't match what is currently on RunPod."
-        : this.activeStep === "__local_exts__"
-          ? "Install or update your local custom node packs on the RunPod Network Volume."
-          : ready
-            ? "All RunPod Serverless checks passed — ready to execute workflows."
-            : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
+        : this.activeStep === "__image_update__"
+          ? "A newer GHCR worker image is available (or your endpoint is not yet pinned to a digest)."
+          : this.activeStep === "__local_exts__"
+            ? "Install or update your local custom node packs on the RunPod Network Volume."
+            : ready
+              ? "All RunPod Serverless checks passed — ready to execute workflows."
+              : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
 
     const chipsHtml = (this.status?.steps || [])
       .map((s) => {
@@ -928,6 +947,8 @@ class RemoteSetupUI {
 
     if (this.activeStep === "__drift__") {
       this.renderDriftDialog(body, footer);
+    } else if (this.activeStep === "__image_update__") {
+      this.renderImageUpdateStep(body, footer);
     } else if (this.activeStep === "__local_exts__") {
       this.renderLocalExtensionsStep(body, footer);
     } else if (this.activeStep === "__overview__") {
@@ -1009,6 +1030,79 @@ class RemoteSetupUI {
         drift.flags || {},
         "Clearing stale deployment config & local metadata cache…"
       );
+    });
+  }
+
+  renderImageUpdateStep(body, footer) {
+    const imgUpd = this.status?.image_update || {};
+    const isUnpinned = imgUpd.status === "unpinned";
+    const esc = (s) =>
+      String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+
+    const bannerText = isUnpinned
+      ? "Your existing endpoint uses a mutable tag (e.g. :latest) without a pinned digest. Trigger a rolling update to pin the latest GHCR image so future updates are detected automatically."
+      : "A newer worker image has been published to GHCR. Run a rolling update to upgrade your existing endpoint in place.";
+
+    body.innerHTML = `
+      <div class="cr-alert cr-alert-warn">${bannerText}</div>
+      <div class="cr-kv">
+        <div class="cr-kv-k">Endpoint</div><div class="cr-kv-v">${esc(imgUpd.endpoint_id || this.status?.config?.endpoint_id || "—")}</div>
+        <div class="cr-kv-k">Repository</div><div class="cr-kv-v">${esc(imgUpd.repository || "—")}:${esc(imgUpd.tag || "latest")}</div>
+        <div class="cr-kv-k">Current</div><div class="cr-kv-v">${esc(imgUpd.deployed_short || `mutable :${imgUpd.tag || "latest"} (unpinned)`)}</div>
+        <div class="cr-kv-k">Latest on GHCR</div><div class="cr-kv-v"><strong>${esc(imgUpd.latest_short || "—")}</strong></div>
+      </div>
+      <div class="cr-hint">A rolling update keeps your exact endpoint ID, attached Network Volume, GPU pools, and timers intact. RunPod replaces workers smoothly with the new immutable digest.</div>
+    `;
+    this.renderErrorBanner(body);
+
+    const proceedAfter = async () => {
+      this.imageUpdateDismissed = true;
+      const le = await this.refreshLocalExtensions();
+      if (le && Number(le.pending_count || 0) > 0) {
+        this.activeStep = "__local_exts__";
+        this.renderModal();
+      } else {
+        this.closeModal();
+      }
+    };
+
+    footer.innerHTML = `
+      <button type="button" class="cr-btn" id="cr-img-skip" ${this.busy ? "disabled" : ""}>Skip for now</button>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-img-roll" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Updating…` : "Update Endpoint (Rolling)"}
+      </button>
+    `;
+
+    footer.querySelector("#cr-img-skip")?.addEventListener("click", proceedAfter);
+    footer.querySelector("#cr-img-roll")?.addEventListener("click", async () => {
+      this.busy = true;
+      this.busyMessage = "Triggering RunPod Serverless rolling update to latest GHCR digest…";
+      this.errorMsg = "";
+      this.infoMsg = "";
+      this.renderModal();
+      try {
+        const res = await apiJson("/api/remote/setup/endpoint/update-image", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        this.status = res;
+        this.imageUpdateDismissed = true;
+        this.updatePill();
+        this.infoMsg = `Rolling update triggered — endpoint pinned to ${res.short_digest || "latest digest"}.`;
+        this.busy = false;
+        this.busyMessage = "";
+        this.activeStep = "__overview__";
+        await this.refreshLocalExtensions();
+        this.renderModal();
+      } catch (err) {
+        this.errorMsg = err.message;
+        this.busy = false;
+        this.busyMessage = "";
+        this.renderModal();
+      }
     });
   }
 
@@ -1313,6 +1407,22 @@ class RemoteSetupUI {
       `
       : "";
 
+    const imgUpd = this.status?.image_update || null;
+    let imgRowText = "—";
+    let imgActionHtml = "";
+    if (imgUpd?.status === "up_to_date") {
+      imgRowText = `Up to date (${imgUpd.latest_short})`;
+      imgActionHtml = `<button type="button" class="cr-preset-btn" id="cr-check-img">Check</button>`;
+    } else if (imgUpd?.status === "update_available") {
+      imgRowText = `Update available (${imgUpd.deployed_short} → ${imgUpd.latest_short})`;
+      imgActionHtml = `<button type="button" class="cr-preset-btn" id="cr-open-img-upd" style="color:#fde68a; border-color:rgba(245,158,11,0.5);">Update</button>`;
+    } else if (imgUpd?.status === "unpinned") {
+      imgRowText = `Unpinned (:${imgUpd.tag || "latest"} · latest ${imgUpd.latest_short})`;
+      imgActionHtml = `<button type="button" class="cr-preset-btn" id="cr-open-img-upd">Pin & Roll</button>`;
+    } else if (imgUpd?.current_image) {
+      imgRowText = imgUpd.current_image;
+    }
+
     const localExts = this.localExtensions?.extensions || [];
     const localPending = Number(this.localExtensions?.pending_count || 0);
     const localExtCardHtml = localExts.length
@@ -1336,6 +1446,11 @@ class RemoteSetupUI {
         <div class="cr-kv-k">Network Volume</div><div class="cr-kv-v">${cfg.volume_name || cfg.volume_id || "Local"} (${cfg.volume_region || "local"})</div>
         <div class="cr-kv-k">S3 Endpoint</div><div class="cr-kv-v">${cfg.local_volume_mode ? "Local volume mode" : cfg.s3_endpoint_url || "—"}</div>
         <div class="cr-kv-k">Serverless Endpoint</div><div class="cr-kv-v">${epInfo?.name ? `${epInfo.name} (${cfg.endpoint_id})` : cfg.endpoint_id || "—"}</div>
+        <div class="cr-kv-k">Worker Image</div>
+        <div class="cr-kv-v" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <span>${imgRowText}</span>
+          ${imgActionHtml}
+        </div>
         <div class="cr-kv-k">GPU Pool(s)</div>
         <div class="cr-kv-v" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
           <span>${gpuPoolsStr}</span>
@@ -1348,6 +1463,29 @@ class RemoteSetupUI {
       ${timersCardHtml}
     `;
     this.renderErrorBanner(body);
+
+    body.querySelector("#cr-open-img-upd")?.addEventListener("click", () => {
+      this.errorMsg = "";
+      this.infoMsg = "";
+      this.activeStep = "__image_update__";
+      this.renderModal();
+    });
+    body.querySelector("#cr-check-img")?.addEventListener("click", async (e) => {
+      e.currentTarget.disabled = true;
+      e.currentTarget.textContent = "Checking…";
+      try {
+        this.status = await apiJson("/api/remote/setup/status?check_image=1");
+        this.updatePill();
+        if (this.status.image_update?.status === "update_available") {
+          this.activeStep = "__image_update__";
+        } else {
+          this.infoMsg = "Worker image matches the latest GHCR digest.";
+        }
+      } catch (err) {
+        this.errorMsg = err.message;
+      }
+      this.renderModal();
+    });
 
     body.querySelector("#cr-open-local-exts")?.addEventListener("click", async () => {
       this.errorMsg = "";
