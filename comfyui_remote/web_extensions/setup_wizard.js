@@ -589,6 +589,77 @@ function injectStyles() {
     .cr-drift-list li { margin-bottom: 3px; }
     .cr-drift-clear { color: #fde68a; }
     .cr-drift-keep { color: #86efac; }
+    .cr-console-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .cr-console-op {
+      border-radius: 10px;
+      background: #0b0d12;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      overflow: hidden;
+    }
+    .cr-console-op.running { border-color: rgba(96, 165, 250, 0.45); }
+    .cr-console-op.succeeded { border-color: rgba(34, 197, 94, 0.4); }
+    .cr-console-op.failed { border-color: rgba(239, 68, 68, 0.45); }
+    .cr-console-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 11px;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+    }
+    .cr-console-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    .cr-console-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: #94a3b8;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .cr-console-sub {
+      padding: 5px 11px;
+      font-size: 11px;
+      color: #94a3b8;
+      background: rgba(255, 255, 255, 0.02);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cr-console-pre {
+      margin: 0;
+      padding: 9px 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .cr-console-empty {
+      color: #64748b;
+      font-style: italic;
+    }
+    #cr-rollout-slot:empty,
+    #cr-local-ext-console-slot:empty {
+      display: none;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -640,11 +711,56 @@ class RemoteSetupUI {
     this.localExtensions = null;
     this.selectedLocalExts = new Set();
     this.localExtResults = null;
+    this.activeRollout = null;
+    this._rolloutPollTimer = null;
+    this._rolloutTickTimer = null;
+    this._rolloutStartLocalMs = 0;
+    this._rolloutBaseElapsed = 0;
+    this.localExtActiveOps = {};
+    this.localExtTrackedIds = [];
+    this.localExtWorkers = null;
+    this._localExtSeqMap = {};
+    this._localExtPollTimer = null;
+    this._localExtTickTimer = null;
+    this._localExtPollingInFlight = false;
     this.introspectProgress = null;
     this.introspectError = null;
     this._introspectStartMs = 0;
     this._introspectPollTimer = null;
     this._introspectTickTimer = null;
+  }
+
+  _esc(s) {
+    return String(s ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;");
+  }
+
+  _renderWorkerPills(workers, extraPills = []) {
+    const pills = [];
+    if (workers) {
+      if (workers.initializing > 0) pills.push(`<span class="cr-wpill cr-wpill-active">Pulling Image / Initializing: ${workers.initializing}</span>`);
+      if (workers.running > 0) pills.push(`<span class="cr-wpill cr-wpill-ok">Running: ${workers.running}</span>`);
+      if (workers.idle > 0) pills.push(`<span class="cr-wpill cr-wpill-ok">Ready / Idle: ${workers.idle}</span>`);
+      if (workers.throttled > 0) pills.push(`<span class="cr-wpill cr-wpill-warn">Waiting for GPU (Throttled): ${workers.throttled}</span>`);
+      if (workers.unhealthy > 0) pills.push(`<span class="cr-wpill cr-wpill-err">Unhealthy: ${workers.unhealthy}</span>`);
+    }
+    for (const p of extraPills) {
+      if (p) pills.push(p);
+    }
+    return pills.length ? `<div class="cr-worker-pills">${pills.join("")}</div>` : "";
+  }
+
+  _isRolloutActive() {
+    return this.activeRollout?.status === "rolling";
+  }
+
+  _hasActiveLocalExtOps() {
+    return this.localExtTrackedIds.some((id) => {
+      const st = this.localExtActiveOps[id]?.status;
+      return st === "pending" || st === "uploading" || st === "running";
+    });
   }
 
   formatElapsed(seconds) {
@@ -676,13 +792,25 @@ class RemoteSetupUI {
     const { ready, completed_count, total_steps } = this.status;
     if (ready) {
       const pendingExt = Number(this.localExtensions?.pending_count || 0);
+      const activeExtCount = Math.max(
+        Number(this.localExtensions?.active_op_ids?.length || 0),
+        this.localExtTrackedIds.filter((id) => {
+          const st = this.localExtActiveOps[id]?.status;
+          return st === "pending" || st === "uploading" || st === "running";
+        }).length
+      );
+      const isRolling = this._isRolloutActive();
       const hasImgUpdate = this.status.image_update?.status === "update_available";
-      if (hasImgUpdate || pendingExt > 0) {
+      if (isRolling || activeExtCount > 0 || hasImgUpdate || pendingExt > 0) {
         const parts = [];
-        if (hasImgUpdate) parts.push("image update");
-        if (pendingExt > 0) parts.push(pendingExt === 1 ? "1 ext update" : `${pendingExt} ext updates`);
+        if (isRolling) parts.push("rolling update");
+        if (activeExtCount > 0) parts.push(activeExtCount === 1 ? "installing ext" : `installing ${activeExtCount} exts`);
+        if (hasImgUpdate && !isRolling) parts.push("image update");
+        if (pendingExt > 0 && activeExtCount === 0) parts.push(pendingExt === 1 ? "1 ext update" : `${pendingExt} ext updates`);
         this.pillEl.innerHTML = `<span class="cr-dot cr-dot-warn"></span><span>RunPod Ready · ${parts.join(", ")}</span>`;
-        this.pillEl.title = "Updates available for your RunPod deployment. Click to review.";
+        this.pillEl.title = isRolling || activeExtCount > 0
+          ? "Background RunPod operation in progress. Click to view live progress."
+          : "Updates available for your RunPod deployment. Click to review.";
       } else {
         this.pillEl.innerHTML = `<span class="cr-dot cr-dot-ok"></span><span>RunPod Ready</span>`;
         this.pillEl.title = "ComfyUI Remote is ready. Click for status & settings.";
@@ -721,10 +849,26 @@ class RemoteSetupUI {
   async refreshStatus({ autoOpenIfIncomplete = false } = {}) {
     try {
       this.status = await apiJson("/api/remote/setup/status");
+      if (this.status.active_rollout) {
+        this.activeRollout = this.status.active_rollout;
+      } else if (this.activeRollout?.status === "rolling") {
+        this.activeRollout = null;
+      }
       if (this.status.ready) {
         await this.refreshLocalExtensions();
       }
       this.updatePill();
+      if (this._isRolloutActive()) {
+        this.startRolloutPolling(this.activeRollout.op_id);
+      } else {
+        this.stopRolloutPolling();
+      }
+      if (this.status.ready && Number(this.localExtensions?.active_op_ids?.length || 0) > 0) {
+        await this.syncLocalExtProgressOnce();
+        if (this._hasActiveLocalExtOps()) {
+          this.startLocalExtPolling();
+        }
+      }
       const needsImgPrompt =
         !this.imageUpdateDismissed && Boolean(this.status.image_update?.needs_prompt);
       if (!this.status.ready || (!this.driftDismissed && this.status.drift?.detected) || needsImgPrompt) {
@@ -791,6 +935,10 @@ class RemoteSetupUI {
 
   closeModal() {
     this.stopIntrospectPolling();
+    this.stopLocalExtPolling();
+    if (!this._isRolloutActive()) {
+      this.stopRolloutPolling();
+    }
     this.modalOpen = false;
     if (this.backdropEl) {
       this.backdropEl.remove();
@@ -799,6 +947,13 @@ class RemoteSetupUI {
   }
 
   async loadStepOptionsWithSpinner(stepId) {
+    if (stepId === "__local_exts__") {
+      await this.syncLocalExtProgressOnce({ initial: true });
+      if (this._hasActiveLocalExtOps()) {
+        this.startLocalExtPolling();
+      }
+      return;
+    }
     if (stepId !== "network_volume" && stepId !== "serverless_endpoint") {
       return;
     }
@@ -1098,11 +1253,15 @@ class RemoteSetupUI {
         });
         this.status = res;
         this.imageUpdateDismissed = true;
+        this.activeRollout = res.rollout || res.active_rollout || null;
         this.updatePill();
         this.infoMsg = `Rolling update triggered — endpoint pinned to ${res.short_digest || "latest digest"}.`;
         this.busy = false;
         this.busyMessage = "";
         this.activeStep = "__overview__";
+        if (this._isRolloutActive()) {
+          this.startRolloutPolling(this.activeRollout.op_id);
+        }
         await this.refreshLocalExtensions();
         this.renderModal();
       } catch (err) {
@@ -1114,14 +1273,356 @@ class RemoteSetupUI {
     });
   }
 
+  _phaseLabel(phase, status) {
+    if (status === "succeeded") return "Installed";
+    if (status === "failed") return "Failed";
+    const map = {
+      queued_local: "Queued",
+      uploading: "Uploading zip",
+      dispatching: "Dispatching",
+      queued: "Waiting for GPU",
+      extracting: "Extracting",
+      installing_deps: "Installing deps",
+      running_install_py: "Running install.py",
+      restarting: "Restarting worker",
+      introspecting: "Snapshotting nodes",
+      resuming: "Resuming stream",
+      running: "Running",
+      completed: "Installed",
+    };
+    return map[phase] || status || "Working";
+  }
+
+  _mergeLocalExtOps(ops, { reset = false } = {}) {
+    if (!Array.isArray(ops)) return false;
+    let addedLogs = false;
+    if (reset) {
+      this.localExtActiveOps = {};
+      this.localExtTrackedIds = [];
+      this._localExtSeqMap = {};
+    }
+    for (const incoming of ops) {
+      if (!incoming || !incoming.op_id) continue;
+      const id = incoming.op_id;
+      const existing = this.localExtActiveOps[id];
+      const mergedLogs = existing && Array.isArray(existing.logs) ? [...existing.logs] : [];
+      const seenSeq = new Set(mergedLogs.map((l) => Number(l.seq || 0)));
+      if (Array.isArray(incoming.logs)) {
+        for (const entry of incoming.logs) {
+          const seq = Number(entry?.seq || 0);
+          if (seq > 0 && seenSeq.has(seq)) continue;
+          if (seq > 0) seenSeq.add(seq);
+          mergedLogs.push(entry);
+          addedLogs = true;
+        }
+      }
+      if (mergedLogs.length > 250) {
+        mergedLogs.splice(0, mergedLogs.length - 250);
+      }
+      const lastSeq = Math.max(
+        Number(this._localExtSeqMap[id] || 0),
+        Number(incoming.log_seq || 0),
+        mergedLogs.length ? Number(mergedLogs[mergedLogs.length - 1].seq || 0) : 0
+      );
+      this._localExtSeqMap[id] = lastSeq;
+      this.localExtActiveOps[id] = {
+        ...(existing || {}),
+        ...incoming,
+        logs: mergedLogs,
+        _syncedAtMs: Date.now(),
+        _baseElapsed: Number(incoming.elapsed_seconds || 0),
+      };
+      if (!this.localExtTrackedIds.includes(id)) {
+        this.localExtTrackedIds.push(id);
+      }
+    }
+    return addedLogs;
+  }
+
+  async syncLocalExtProgressOnce({ opIds = null, initial = false } = {}) {
+    if (this._localExtPollingInFlight) return;
+    this._localExtPollingInFlight = true;
+    try {
+      const ids = Array.isArray(opIds) && opIds.length ? opIds : this.localExtTrackedIds;
+      let anyNewLogs = false;
+      if (!ids.length || initial) {
+        const res = await apiJson("/api/remote/local-extensions/progress");
+        if (res.workers !== undefined) this.localExtWorkers = res.workers;
+        if (Array.isArray(res.ops) && res.ops.length > 0) {
+          anyNewLogs = this._mergeLocalExtOps(res.ops, { reset: initial });
+        }
+      } else {
+        for (const id of ids) {
+          const after = Number(this._localExtSeqMap[id] || 0);
+          const res = await apiJson(
+            `/api/remote/local-extensions/progress?op_id=${encodeURIComponent(id)}&after=${after}`
+          );
+          if (res.workers !== undefined) this.localExtWorkers = res.workers;
+          if (Array.isArray(res.ops) && res.ops.length > 0) {
+            if (this._mergeLocalExtOps(res.ops)) anyNewLogs = true;
+          }
+        }
+      }
+      this._updateLocalExtConsoleDom(anyNewLogs);
+      this.updatePill();
+    } catch {
+      // Ignore transient poll errors while server/worker is busy
+    } finally {
+      this._localExtPollingInFlight = false;
+    }
+  }
+
+  _updateLocalExtConsoleDom(scrollToBottom = false) {
+    if (!this.modalOpen || this.activeStep !== "__local_exts__") return;
+    const slot = this.backdropEl?.querySelector("#cr-local-ext-console-slot");
+    if (!slot) return;
+
+    // Remember which consoles are pinned near bottom so manual scrolling isn't hijacked
+    const stickyIds = new Set();
+    slot.querySelectorAll(".cr-console-pre").forEach((pre) => {
+      const dist = pre.scrollHeight - pre.scrollTop - pre.clientHeight;
+      if (dist < 40) stickyIds.add(pre.getAttribute("data-op-id"));
+    });
+    const scrollPositions = {};
+    slot.querySelectorAll(".cr-console-pre").forEach((pre) => {
+      scrollPositions[pre.getAttribute("data-op-id")] = pre.scrollTop;
+    });
+
+    slot.innerHTML = this.buildLocalExtConsoleHtml();
+
+    slot.querySelectorAll(".cr-console-pre").forEach((pre) => {
+      const id = pre.getAttribute("data-op-id");
+      if (scrollToBottom || stickyIds.has(id) || scrollPositions[id] == null) {
+        pre.scrollTop = pre.scrollHeight;
+      } else {
+        pre.scrollTop = scrollPositions[id];
+      }
+    });
+  }
+
+  startLocalExtPolling() {
+    this.stopLocalExtPolling();
+    const tick = () => {
+      if (!this.modalOpen || this.activeStep !== "__local_exts__") return;
+      for (const id of this.localExtTrackedIds) {
+        const op = this.localExtActiveOps[id];
+        if (!op || !["pending", "uploading", "running"].includes(op.status)) continue;
+        const el = this.backdropEl?.querySelector(`[data-ext-elapsed="${id}"]`);
+        if (el) {
+          const sec = (op._baseElapsed || 0) + (Date.now() - (op._syncedAtMs || Date.now())) / 1000;
+          el.textContent = this.formatElapsed(sec);
+        }
+      }
+    };
+    this._localExtTickTimer = window.setInterval(tick, 1000);
+
+    const poll = async () => {
+      await this.syncLocalExtProgressOnce();
+      if (!this._hasActiveLocalExtOps()) {
+        this.stopLocalExtPolling();
+        const allOk =
+          this.localExtTrackedIds.length > 0 &&
+          this.localExtTrackedIds.every((id) => this.localExtActiveOps[id]?.status === "succeeded");
+        if (this.localExtTrackedIds.length > 0) {
+          if (allOk) {
+            this.infoMsg = "Local extension(s) installed and synced to your browser.";
+            this.errorMsg = "";
+          } else {
+            this.errorMsg = "One or more extensions failed to install. Check the live log below.";
+            this.infoMsg = "";
+          }
+        }
+        await this.refreshLocalExtensions();
+        this.selectedLocalExts.clear();
+        (this.localExtensions?.extensions || [])
+          .filter((e) => e.status === "not_installed" || e.status === "updated")
+          .forEach((e) => this.selectedLocalExts.add(e.dir_name));
+        this.updatePill();
+        if (this.modalOpen && this.activeStep === "__local_exts__") {
+          this.renderModal();
+        }
+      }
+    };
+    this._localExtPollTimer = window.setInterval(poll, 1000);
+    window.setTimeout(poll, 350);
+  }
+
+  stopLocalExtPolling() {
+    if (this._localExtPollTimer) {
+      window.clearInterval(this._localExtPollTimer);
+      this._localExtPollTimer = null;
+    }
+    if (this._localExtTickTimer) {
+      window.clearInterval(this._localExtTickTimer);
+      this._localExtTickTimer = null;
+    }
+  }
+
+  buildLocalExtConsoleHtml() {
+    const ids = this.localExtTrackedIds.filter((id) => this.localExtActiveOps[id]);
+    if (!ids.length) return "";
+    const anyActive = this._hasActiveLocalExtOps();
+    const workersHtml = anyActive ? this._renderWorkerPills(this.localExtWorkers) : "";
+
+    const blocks = ids
+      .map((id) => {
+        const op = this.localExtActiveOps[id];
+        const isActive = ["pending", "uploading", "running"].includes(op.status);
+        const cls = isActive ? "running" : op.status === "succeeded" ? "succeeded" : "failed";
+        const badgeCls = isActive
+          ? "cr-badge cr-badge-medium"
+          : op.status === "succeeded"
+            ? "cr-badge cr-badge-high"
+            : "cr-badge cr-badge-none";
+        const badgeStyle =
+          op.status === "failed"
+            ? ' style="background:rgba(239,68,68,0.2);color:#fca5a5;border-color:rgba(239,68,68,0.45);"'
+            : "";
+        const elapsedSec = isActive
+          ? (op._baseElapsed || 0) + (Date.now() - (op._syncedAtMs || Date.now())) / 1000
+          : Number(op.elapsed_seconds || op._baseElapsed || 0);
+        const logs = Array.isArray(op.logs) ? op.logs : [];
+        const logText = logs.length
+          ? logs.map((e) => this._esc(typeof e === "string" ? e : e?.line || "")).join("\n")
+          : `<span class="cr-console-empty">Waiting for worker output…</span>`;
+        const jobTag = op.rp_job_id ? `<span title="RunPod Job ID">${this._esc(op.rp_job_id)}</span>` : "";
+
+        return `
+          <div class="cr-console-op ${cls}">
+            <div class="cr-console-head">
+              <div class="cr-console-title">
+                ${isActive ? `<span class="cr-spinner cr-spinner-sm" style="margin-right:0;"></span>` : ""}
+                <span>${this._esc(op.pack_name || id)}</span>
+                <span class="${badgeCls}"${badgeStyle}>${this._esc(this._phaseLabel(op.phase, op.status))}</span>
+              </div>
+              <div class="cr-console-meta">
+                ${jobTag}
+                <span data-ext-elapsed="${this._esc(id)}">${this.formatElapsed(elapsedSec)}</span>
+              </div>
+            </div>
+            ${op.message ? `<div class="cr-console-sub">${this._esc(op.message)}</div>` : ""}
+            <pre class="cr-console-pre" data-op-id="${this._esc(id)}">${logText}</pre>
+          </div>
+        `;
+      })
+      .join("");
+
+    return `
+      <div class="cr-section-card">
+        <div class="cr-section-title">
+          <span>${anyActive ? "Live Install Console (scoped to this install)" : "Recent Install Console"}</span>
+          <span class="cr-hint" style="font-weight:400;">Isolated stream · survives refresh</span>
+        </div>
+        ${workersHtml}
+        <div class="cr-console-stack">${blocks}</div>
+      </div>
+    `;
+  }
+
+  buildRolloutCardHtml() {
+    const r = this.activeRollout;
+    if (!r) return "";
+    const isRolling = r.status === "rolling";
+    const isFailed = r.status === "failed";
+    const elapsedSec = isRolling
+      ? this._rolloutBaseElapsed + (this._rolloutStartLocalMs ? (Date.now() - this._rolloutStartLocalMs) / 1000 : 0)
+      : Number(r.elapsed_seconds || this._rolloutBaseElapsed || 0);
+
+    const fromTag = r.from_short ? this._esc(r.from_short) : "unpinned";
+    const toTag = this._esc(r.target_short || "latest");
+    const extraPills = [];
+    if (Number(r.pre_rollout_running || 0) > 0) {
+      extraPills.push(`<span class="cr-wpill cr-wpill-warn">Draining old: ${r.pre_rollout_running}</span>`);
+    }
+    if (Number(r.post_rollout_ready || 0) > 0) {
+      extraPills.push(`<span class="cr-wpill cr-wpill-ok">New ready: ${r.post_rollout_ready}</span>`);
+    }
+    const pillsHtml = this._renderWorkerPills(r.workers, extraPills);
+    const borderColor = isRolling
+      ? "rgba(96,165,250,0.45)"
+      : isFailed
+        ? "rgba(239,68,68,0.45)"
+        : "rgba(34,197,94,0.4)";
+
+    return `
+      <div class="cr-progress-card" style="border-color:${borderColor};">
+        <div class="cr-progress-top">
+          <div class="cr-progress-title">
+            ${isRolling ? `<span class="cr-spinner"></span>` : `<span class="cr-dot ${isFailed ? "cr-dot-err" : "cr-dot-ok"}"></span>`}
+            <span>Rolling Update: <code>${fromTag}</code> → <code>${toTag}</code></span>
+          </div>
+          <span class="cr-elapsed" id="cr-rollout-elapsed">${this.formatElapsed(elapsedSec)} elapsed</span>
+        </div>
+        <div class="cr-hint" style="color:${isFailed ? "#fca5a5" : "#e2e8f0"};">${this._esc(r.message || (isRolling ? "Updating RunPod workers…" : "Rollout complete."))}</div>
+        ${pillsHtml}
+      </div>
+    `;
+  }
+
+  startRolloutPolling(opId = null) {
+    this.stopRolloutPolling();
+    const targetId = opId || this.activeRollout?.op_id || null;
+    this._rolloutBaseElapsed = Number(this.activeRollout?.elapsed_seconds || 0);
+    this._rolloutStartLocalMs = Date.now();
+
+    this._rolloutTickTimer = window.setInterval(() => {
+      const el = this.backdropEl?.querySelector("#cr-rollout-elapsed");
+      if (el && this._isRolloutActive()) {
+        const sec = this._rolloutBaseElapsed + (Date.now() - this._rolloutStartLocalMs) / 1000;
+        el.textContent = `${this.formatElapsed(sec)} elapsed`;
+      }
+    }, 1000);
+
+    const pollOnce = async () => {
+      try {
+        const q = targetId ? `?op_id=${encodeURIComponent(targetId)}` : "";
+        const res = await apiJson(`/api/remote/setup/endpoint/rollout-status${q}`);
+        const rollout = res.rollout || null;
+        if (!rollout) {
+          this.stopRolloutPolling();
+          return;
+        }
+        this.activeRollout = rollout;
+        this._rolloutBaseElapsed = Number(rollout.elapsed_seconds || 0);
+        this._rolloutStartLocalMs = Date.now();
+        this.updatePill();
+
+        const slot = this.backdropEl?.querySelector("#cr-rollout-slot");
+        if (slot) slot.innerHTML = this.buildRolloutCardHtml();
+
+        if (rollout.status !== "rolling") {
+          this.stopRolloutPolling();
+          this.status = await apiJson("/api/remote/setup/status");
+          this.updatePill();
+          if (this.modalOpen && (this.activeStep === "__overview__" || this.activeStep === "__local_exts__")) {
+            this.renderModal();
+          }
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+
+    this._rolloutPollTimer = window.setInterval(pollOnce, 2000);
+    window.setTimeout(pollOnce, 600);
+  }
+
+  stopRolloutPolling() {
+    if (this._rolloutPollTimer) {
+      window.clearInterval(this._rolloutPollTimer);
+      this._rolloutPollTimer = null;
+    }
+    if (this._rolloutTickTimer) {
+      window.clearInterval(this._rolloutTickTimer);
+      this._rolloutTickTimer = null;
+    }
+  }
+
   renderLocalExtensionsStep(body, footer) {
     const data = this.localExtensions || { dirs: [], extensions: [] };
     const exts = data.extensions || [];
-    const esc = (s) =>
-      String(s ?? "")
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;");
+    const esc = (s) => this._esc(s);
+    const extBusy = this.busy || this._hasActiveLocalExtOps();
 
     const statusBadge = (st) => {
       if (st === "up_to_date") return `<span class="cr-badge cr-badge-high">Up to date</span>`;
@@ -1142,7 +1643,7 @@ class RemoteSetupUI {
             if (e.has_web) parts.push("web/");
             return `
               <label class="cr-pool-card ${checked ? "selected" : ""}" data-ext="${esc(e.dir_name)}">
-                <input type="checkbox" value="${esc(e.dir_name)}" ${checked ? "checked" : ""} ${this.busy ? "disabled" : ""} />
+                <input type="checkbox" value="${esc(e.dir_name)}" ${checked ? "checked" : ""} ${extBusy ? "disabled" : ""} />
                 <div class="cr-pool-main">
                   <div class="cr-pool-top">
                     <span>${esc(e.dir_name)}</span>
@@ -1157,24 +1658,9 @@ class RemoteSetupUI {
           .join("")
       : `<div class="cr-alert cr-alert-info">No local extensions found in <code>${esc((data.dirs || ["./local_extensions"]).join(", "))}</code>.</div>`;
 
-    const resultsHtml =
-      this.localExtResults && this.localExtResults.length
-        ? `<div class="cr-section-card">
-            <div class="cr-section-title"><span>Last install results</span></div>
-            <ul class="cr-drift-list">
-              ${this.localExtResults
-                .map((r) => {
-                  const logsTail = Array.isArray(r.logs) && r.logs.length ? r.logs.slice(-12).join("\n") : "";
-                  const logBlock =
-                    !r.success && logsTail
-                      ? `<details class="cr-details" open style="margin-top:4px;"><summary>Worker install log</summary><pre style="margin:6px 0 0; padding:8px; background:#0b0d12; border:1px solid rgba(255,255,255,0.1); border-radius:6px; font-size:11px; overflow-x:auto; white-space:pre-wrap; max-height:180px;">${esc(logsTail)}</pre></details>`
-                      : "";
-                  return `<li><strong>${esc(r.name)}</strong>: ${r.success ? "Installed & synced" : esc(r.message || "Failed")}${logBlock}</li>`;
-                })
-                .join("")}
-            </ul>
-          </div>`
-        : "";
+    const rolloutWarnHtml = this._isRolloutActive()
+      ? `<div class="cr-alert cr-alert-warn"><strong>Rolling update in progress</strong> (${esc(this.activeRollout?.from_short || "unpinned")} → ${esc(this.activeRollout?.target_short || "latest")}). Previous workers may still be draining — installing now could hit an older worker until the rollout settles.</div>`
+      : "";
 
     const postSetupOkHtml = this.localExtOpenedFromOverview
       ? ""
@@ -1182,13 +1668,17 @@ class RemoteSetupUI {
 
     body.innerHTML = `
       ${postSetupOkHtml}
+      ${rolloutWarnHtml}
       <div class="cr-hint">
         Selected extensions are zipped deterministically, uploaded to your RunPod Network Volume via S3, and installed with ComfyUI's standard process (<code>requirements.txt</code>, <code>install.py</code>, hot-restart, and JS sync).
       </div>
       <div class="cr-pool-list" id="cr-local-ext-list">${cardsHtml}</div>
-      ${resultsHtml}
+      <div id="cr-local-ext-console-slot">${this.buildLocalExtConsoleHtml()}</div>
     `;
     this.renderErrorBanner(body);
+    body.querySelectorAll(".cr-console-pre").forEach((pre) => {
+      pre.scrollTop = pre.scrollHeight;
+    });
 
     body.querySelectorAll('#cr-local-ext-list input[type="checkbox"]').forEach((cb) => {
       cb.addEventListener("change", () => {
@@ -1196,7 +1686,7 @@ class RemoteSetupUI {
         else this.selectedLocalExts.delete(cb.value);
         cb.closest(".cr-pool-card")?.classList.toggle("selected", cb.checked);
         const installBtn = footer.querySelector("#cr-local-ext-install");
-        if (installBtn && !this.busy) {
+        if (installBtn && !extBusy) {
           installBtn.textContent = `Install Selected (${this.selectedLocalExts.size})`;
           installBtn.disabled = this.selectedLocalExts.size === 0;
         }
@@ -1206,11 +1696,11 @@ class RemoteSetupUI {
     const dismissLabel = this.localExtOpenedFromOverview ? "Back to Status" : "Skip for now";
     footer.innerHTML = `
       <div style="display:flex; gap:8px;">
-        <button type="button" class="cr-btn" id="cr-local-ext-refresh" ${this.busy ? "disabled" : ""}>Refresh</button>
-        <button type="button" class="cr-btn" id="cr-local-ext-skip" ${this.busy ? "disabled" : ""}>${dismissLabel}</button>
+        <button type="button" class="cr-btn" id="cr-local-ext-refresh" ${extBusy ? "disabled" : ""}>Refresh</button>
+        <button type="button" class="cr-btn" id="cr-local-ext-skip">${extBusy ? "Run in Background" : dismissLabel}</button>
       </div>
-      <button type="button" class="cr-btn cr-btn-primary" id="cr-local-ext-install" ${this.busy || this.selectedLocalExts.size === 0 ? "disabled" : ""}>
-        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Installing…` : `Install Selected (${this.selectedLocalExts.size})`}
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-local-ext-install" ${extBusy || this.selectedLocalExts.size === 0 ? "disabled" : ""}>
+        ${extBusy ? `<span class="cr-spinner cr-spinner-sm"></span>Installing…` : `Install Selected (${this.selectedLocalExts.size})`}
       </button>
     `;
 
@@ -1218,6 +1708,7 @@ class RemoteSetupUI {
       this.errorMsg = "";
       this.infoMsg = "";
       await this.refreshLocalExtensions();
+      await this.syncLocalExtProgressOnce({ initial: true });
       this.renderModal();
     });
     footer.querySelector("#cr-local-ext-skip")?.addEventListener("click", () => {
@@ -1235,7 +1726,7 @@ class RemoteSetupUI {
       const names = Array.from(this.selectedLocalExts);
       if (!names.length) return;
       this.busy = true;
-      this.busyMessage = `Uploading & installing ${names.length} local extension(s) on RunPod…`;
+      this.busyMessage = `Starting upload & install for ${names.length} local extension(s)…`;
       this.errorMsg = "";
       this.infoMsg = "";
       this.localExtResults = null;
@@ -1243,23 +1734,16 @@ class RemoteSetupUI {
       try {
         const res = await apiJson("/api/remote/local-extensions/install", {
           method: "POST",
-          body: JSON.stringify({ names }),
+          body: JSON.stringify({ names, async: true }),
         });
-        this.localExtResults = res.results || [];
-        this.localExtensions = res.status || this.localExtensions;
-        this.selectedLocalExts.clear();
-        (this.localExtensions?.extensions || [])
-          .filter((e) => e.status === "not_installed" || e.status === "updated")
-          .forEach((e) => this.selectedLocalExts.add(e.dir_name));
+        this._mergeLocalExtOps(res.ops || [], { reset: true });
+        this.busy = false;
+        this.busyMessage = "";
         this.updatePill();
-        if (res.ok) {
-          this.infoMsg = "Local extension(s) installed and synced to your browser.";
-        } else {
-          this.errorMsg = "One or more extensions failed to install. Check the details below.";
-        }
+        this.renderModal();
+        this.startLocalExtPolling();
       } catch (err) {
         this.errorMsg = err.message;
-      } finally {
         this.busy = false;
         this.busyMessage = "";
         this.renderModal();
@@ -1451,13 +1935,14 @@ class RemoteSetupUI {
 
     const localExts = this.localExtensions?.extensions || [];
     const localPending = Number(this.localExtensions?.pending_count || 0);
+    const localActiveCount = Number(this.localExtensions?.active_op_ids?.length || 0);
     const localExtCardHtml = localExts.length
       ? `
       <div class="cr-section-card">
         <div class="cr-section-title">
-          <span>Local Extensions (${localExts.length} found${localPending > 0 ? ` · ${localPending} pending` : ""})</span>
-          <button type="button" class="cr-btn ${localPending > 0 ? "cr-btn-primary" : ""}" id="cr-open-local-exts" style="padding:5px 12px; font-size:12px;">
-            ${localPending > 0 ? "Review & Sync" : "Manage"}
+          <span>Local Extensions (${localExts.length} found${localActiveCount > 0 ? ` · ${localActiveCount} installing` : localPending > 0 ? ` · ${localPending} pending` : ""})</span>
+          <button type="button" class="cr-btn ${localPending > 0 || localActiveCount > 0 ? "cr-btn-primary" : ""}" id="cr-open-local-exts" style="padding:5px 12px; font-size:12px;">
+            ${localActiveCount > 0 ? "View Live Log" : localPending > 0 ? "Review & Sync" : "Manage"}
           </button>
         </div>
         <div class="cr-hint">Deterministic zip hashes compared against your RunPod Network Volume.</div>
@@ -1467,6 +1952,7 @@ class RemoteSetupUI {
 
     body.innerHTML = `
       <div class="cr-alert cr-alert-ok">ComfyUI Remote is connected and ready to run workflows on RunPod Serverless.</div>
+      <div id="cr-rollout-slot">${this.buildRolloutCardHtml()}</div>
       <div class="cr-kv">
         <div class="cr-kv-k">API Key</div><div class="cr-kv-v">${cfg.api_key_masked || "Configured"}</div>
         <div class="cr-kv-k">Network Volume</div><div class="cr-kv-v">${cfg.volume_name || cfg.volume_id || "Local"} (${cfg.volume_region || "local"})</div>
@@ -1519,8 +2005,12 @@ class RemoteSetupUI {
       this.localExtResults = null;
       this.localExtOpenedFromOverview = true;
       await this.refreshLocalExtensions();
+      await this.syncLocalExtProgressOnce({ initial: true });
       this.activeStep = "__local_exts__";
       this.renderModal();
+      if (this._hasActiveLocalExtOps()) {
+        this.startLocalExtPolling();
+      }
     });
 
     body.querySelector("#cr-edit-pools")?.addEventListener("click", async () => {

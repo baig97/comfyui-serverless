@@ -47,6 +47,8 @@ class ManagerTask:
     result_message: str = ""
     installed_packs: dict[str, Any] = field(default_factory=dict)
     logs: list[str] = field(default_factory=list, repr=False)
+    on_job_id: Callable[[str], Any] | None = field(default=None, repr=False)
+    on_log: Callable[[str], Any] | None = field(default=None, repr=False)
 
     def to_queue_dict(self) -> dict[str, Any]:
         return {
@@ -156,6 +158,8 @@ class LocalNodeManager:
         ui_id: str | None = None,
         client_id: str = "unknown",
         auto_start: bool = True,
+        on_job_id: Callable[[str], Any] | None = None,
+        on_log: Callable[[str], Any] | None = None,
     ) -> ManagerTask:
         norm_kind = kind.strip().lower()
         if norm_kind not in VALID_TASK_KINDS:
@@ -172,6 +176,8 @@ class LocalNodeManager:
             client_id=client_id or "unknown",
             kind=norm_kind,
             params=dict(params or {}),
+            on_job_id=on_job_id,
+            on_log=on_log,
         )
         async with self._lock:
             self._pending.append(task)
@@ -264,28 +270,29 @@ class LocalNodeManager:
             )
             await self.ws.send_json("cm-queue-status", self.get_queue_status(), None)
 
-    async def _execute_remote_manage_task(self, task: ManagerTask) -> tuple[bool, str]:
-        if not self.runpod.configured:
-            raise RunPodError("RunPod Serverless endpoint is not configured.")
-
-        job_input = {
-            "mode": "manage_nodes",
-            "action": task.kind,
-            "params": task.params,
-        }
-        run_resp = await self.runpod.run(job_input)
-        rp_job_id = str(run_resp.get("id", ""))
-        if not rp_job_id:
-            raise RunPodError(f"RunPod /run did not return a job id: {run_resp}")
-
-        await self._emit_log(
-            f"[comfyui-remote] Dispatched '{task.kind}' job {rp_job_id} to RunPod Serverless...",
-            task.client_id,
-        )
-
+    async def _poll_manage_job(
+        self,
+        rp_job_id: str,
+        *,
+        client_id: str,
+        on_log: Callable[[str], Any] | None = None,
+        task: ManagerTask | None = None,
+    ) -> tuple[bool, str]:
         deadline = time.monotonic() + self.config.server.node_install_timeout_seconds
         poll_interval = self.config.runpod.stream_poll_interval
         complete_chunk: dict[str, Any] | None = None
+
+        async def _record_log(line: str) -> None:
+            if task is not None:
+                task.logs.append(line)
+                if len(task.logs) > 60:
+                    del task.logs[:-60]
+            if on_log is not None:
+                try:
+                    on_log(line)
+                except Exception as exc:
+                    logger.debug("Scoped log callback error: %s", exc)
+            await self._emit_log(line, client_id)
 
         async def _consume(chunk: dict[str, Any]) -> None:
             nonlocal complete_chunk
@@ -293,10 +300,7 @@ class LocalNodeManager:
             if kind == "log":
                 line = str(chunk.get("line", ""))
                 if line:
-                    task.logs.append(line)
-                    if len(task.logs) > 60:
-                        del task.logs[:-60]
-                    await self._emit_log(line, task.client_id)
+                    await _record_log(line)
             elif kind == "manage_complete":
                 complete_chunk = chunk
 
@@ -352,13 +356,81 @@ class LocalNodeManager:
         err = complete_chunk.get("error")
         return ok, (str(err) if err else "ok")
 
+    async def _execute_remote_manage_task(self, task: ManagerTask) -> tuple[bool, str]:
+        if not self.runpod.configured:
+            raise RunPodError("RunPod Serverless endpoint is not configured.")
+
+        job_input = {
+            "mode": "manage_nodes",
+            "action": task.kind,
+            "params": task.params,
+        }
+        run_resp = await self.runpod.run(job_input)
+        rp_job_id = str(run_resp.get("id", ""))
+        if not rp_job_id:
+            raise RunPodError(f"RunPod /run did not return a job id: {run_resp}")
+
+        if task.on_job_id is not None:
+            try:
+                task.on_job_id(rp_job_id)
+            except Exception as exc:
+                logger.debug("on_job_id callback error: %s", exc)
+
+        dispatch_line = f"[comfyui-remote] Dispatched '{task.kind}' job {rp_job_id} to RunPod Serverless..."
+        task.logs.append(dispatch_line)
+        if task.on_log is not None:
+            try:
+                task.on_log(dispatch_line)
+            except Exception:
+                pass
+        await self._emit_log(dispatch_line, task.client_id)
+
+        return await self._poll_manage_job(
+            rp_job_id,
+            client_id=task.client_id,
+            on_log=task.on_log,
+            task=task,
+        )
+
+    async def resume_remote_manage_job(
+        self,
+        rp_job_id: str,
+        *,
+        client_id: str = "resume",
+        on_log: Callable[[str], Any] | None = None,
+    ) -> tuple[bool, str]:
+        """Re-attach to an in-flight RunPod `manage_nodes` job after a local server restart."""
+        if not self.runpod.configured:
+            return False, "RunPod Serverless endpoint is not configured."
+        resume_line = f"[comfyui-remote] Re-attaching to in-flight RunPod job {rp_job_id}..."
+        if on_log is not None:
+            try:
+                on_log(resume_line)
+            except Exception:
+                pass
+        return await self._poll_manage_job(
+            rp_job_id,
+            client_id=client_id,
+            on_log=on_log,
+            task=None,
+        )
+
     async def run_task_and_wait(
         self,
         kind: str,
         params: dict[str, Any],
         client_id: str = "cli",
+        on_job_id: Callable[[str], Any] | None = None,
+        on_log: Callable[[str], Any] | None = None,
     ) -> ManagerTask:
-        task = await self.enqueue_task(kind=kind, params=params, client_id=client_id, auto_start=True)
+        task = await self.enqueue_task(
+            kind=kind,
+            params=params,
+            client_id=client_id,
+            auto_start=True,
+            on_job_id=on_job_id,
+            on_log=on_log,
+        )
         await task.done_event.wait()
         return task
 

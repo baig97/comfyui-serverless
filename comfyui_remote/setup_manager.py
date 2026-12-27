@@ -19,6 +19,7 @@ import os
 import re
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
 
@@ -33,6 +34,7 @@ from comfyui_remote.config import (
 )
 from comfyui_remote.image_check import GhcrImageChecker, parse_ghcr_image, short_digest
 from comfyui_remote.metadata_sync import MetadataSyncService
+from comfyui_remote.operations import OperationsStore
 from comfyui_remote.runpod_client import RunPodClient, RunPodError
 from comfyui_remote.runpod_control import RunPodControlClient, build_serverless_gpu_pools
 from comfyui_remote.storage import RunPodS3Storage, StorageBackend
@@ -160,6 +162,7 @@ class SetupManager:
         on_soft_reboot: Callable[[], Awaitable[None]] | None = None,
         storage_probe_factory: Callable[[VolumeS3Config], StorageBackend] | None = None,
         image_checker: GhcrImageChecker | None = None,
+        ops_store: OperationsStore | None = None,
     ) -> None:
         self._get_config = get_config
         self._get_storage = get_storage
@@ -170,6 +173,7 @@ class SetupManager:
         self._on_soft_reboot = on_soft_reboot
         self._storage_probe_factory = storage_probe_factory or RunPodS3Storage
         self._image_checker = image_checker or GhcrImageChecker()
+        self._ops = ops_store
         self._introspect_progress: dict[str, Any] = {
             "active": False,
             "action": None,
@@ -733,6 +737,11 @@ class SetupManager:
         first_incomplete = next((s["id"] for s in steps if s["status"] != "ok"), None)
         completed_count = sum(1 for s in steps if s["status"] == "ok")
 
+        active_rollout = (
+            self._ops.get_active_rollout(cfg.runpod.endpoint_id)
+            if self._ops is not None and cfg.runpod.endpoint_id
+            else None
+        )
         return {
             "ready": ready,
             "current_step": first_incomplete,
@@ -741,6 +750,7 @@ class SetupManager:
             "steps": steps,
             "drift": drift,
             "image_update": image_update,
+            "active_rollout": active_rollout,
             "config": self._safe_config_summary(),
         }
 
@@ -1452,6 +1462,9 @@ class SetupManager:
                 f"Automatic rolling update currently supports public ghcr.io images (got '{raw_image}')."
             )
 
+        from_digest = parsed.pinned_digest or (
+            str(saved.get("digest")).strip().lower() if saved.get("digest") else None
+        )
         target_tag = str(payload.get("tag") or saved.get("tag") or parsed.tag or "latest").strip()
         latest_digest = await self._image_checker.fetch_latest_digest(
             parsed.repository, target_tag, force=True
@@ -1470,6 +1483,25 @@ class SetupManager:
             tag=target_tag,
             digest=latest_digest,
         )
+        rollout_op: dict[str, Any] | None = None
+        if self._ops is not None:
+            rollout_op = self._ops.create_op(
+                "image_rollout",
+                endpoint_id=cfg.runpod.endpoint_id,
+                repository=parsed.base_ref,
+                tag=target_tag,
+                from_digest=from_digest,
+                from_short=short_digest(from_digest),
+                target_digest=latest_digest,
+                target_short=short_digest(latest_digest),
+                target_image=pinned_image,
+                status="rolling",
+                phase="rolling",
+                message=f"Rolling update triggered to {short_digest(latest_digest)}. Checking worker states…",
+                workers=None,
+                pre_rollout_running=0,
+                post_rollout_ready=0,
+            )
         status = await self.evaluate_status(force_image_check=False)
         return {
             "updated": True,
@@ -1477,8 +1509,118 @@ class SetupManager:
             "image": pinned_image,
             "digest": latest_digest,
             "short_digest": short_digest(latest_digest),
+            "rollout": rollout_op,
             **status,
         }
+
+    @staticmethod
+    def _parse_iso_ts(value: Any) -> float | None:
+        if not value:
+            return None
+        try:
+            text = str(value).strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            return datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            return None
+
+    async def get_rollout_status(self, op_id: str | None = None) -> dict[str, Any]:
+        """Evaluate live RunPod worker drain/init state against a persisted `image_rollout` op."""
+        if self._ops is None:
+            return {"rollout": None}
+
+        cfg = self._get_config()
+        rollout = (
+            self._ops.get_op(op_id)
+            if op_id
+            else self._ops.get_active_rollout(cfg.runpod.endpoint_id)
+            or self._ops.get_latest_rollout(cfg.runpod.endpoint_id)
+        )
+        if rollout is None:
+            return {"rollout": None}
+
+        rollout_id = str(rollout["op_id"])
+        started_at = float(rollout.get("started_at") or time.time())
+        endpoint_id = str(rollout.get("endpoint_id") or cfg.runpod.endpoint_id or "")
+
+        if rollout.get("status") != "rolling" or not endpoint_id or not cfg.runpod.api_key:
+            end_t = float(rollout.get("finished_at") or time.time())
+            rollout["elapsed_seconds"] = round(max(0.0, end_t - started_at), 1)
+            return {"rollout": rollout}
+
+        try:
+            worker_info = await self._get_control().list_workers(endpoint_id)
+            summary = worker_info.get("summary") or {}
+            workers = worker_info.get("workers") or []
+
+            pre_running = 0
+            post_ready = 0
+            initializing = int(summary.get("initializing", 0))
+            throttled = int(summary.get("throttled", 0))
+            unhealthy = int(summary.get("unhealthy", 0))
+
+            for w in workers:
+                w_status = str(w.get("status") or "").upper()
+                w_ts = self._parse_iso_ts(w.get("started_at"))
+                is_pre = w_ts is not None and w_ts < started_at
+                if w_status == "RUNNING" and is_pre:
+                    pre_running += 1
+                elif w_status in ("IDLE", "RUNNING") and not is_pre:
+                    post_ready += 1
+
+            elapsed = round(max(0.0, time.time() - started_at), 1)
+            if pre_running > 0:
+                new_status = "rolling"
+                phase = "draining_old_workers"
+                message = (
+                    f"Draining {pre_running} previous worker(s) before switching to "
+                    f"{rollout.get('target_short') or 'new digest'}…"
+                )
+            elif initializing > 0:
+                new_status = "rolling"
+                phase = "pulling_image"
+                message = (
+                    f"Pulling/starting new worker image {rollout.get('target_short') or ''}…"
+                )
+            elif throttled > 0:
+                new_status = "rolling"
+                phase = "waiting_for_gpu"
+                message = "Waiting for an available GPU slot to start the new worker image…"
+            elif unhealthy > 0 and post_ready == 0:
+                new_status = "failed"
+                phase = "unhealthy"
+                message = f"{unhealthy} worker(s) reported UNHEALTHY during rollout. Check RunPod logs."
+            else:
+                # No pre-rollout workers draining, none initializing/throttled -> endpoint is cleanly pinned & ready!
+                new_status = "settled"
+                phase = "settled"
+                message = (
+                    f"Rolling update settled on {rollout.get('target_short') or 'new digest'}."
+                    + (
+                        " (Min=0 endpoint — next job will cold-start on the new image.)"
+                        if post_ready == 0
+                        else f" ({post_ready} worker(s) ready on the new image.)"
+                    )
+                )
+
+            updates: dict[str, Any] = {
+                "status": new_status,
+                "phase": phase,
+                "message": message,
+                "workers": summary,
+                "pre_rollout_running": pre_running,
+                "post_rollout_ready": post_ready,
+            }
+            if new_status in ("settled", "failed"):
+                updates["finished_at"] = time.time()
+            rollout = self._ops.update_op(rollout_id, **updates) or rollout
+            rollout["elapsed_seconds"] = elapsed
+        except Exception as exc:
+            logger.debug("Rollout status poll skipped: %s", exc)
+            rollout["elapsed_seconds"] = round(max(0.0, time.time() - started_at), 1)
+
+        return {"rollout": rollout}
 
     # --- Route registration ---
 
@@ -1487,6 +1629,11 @@ class SetupManager:
         async def setup_status(request: web.Request) -> web.Response:
             force_img = request.rel_url.query.get("check_image", "").lower() in ("1", "true", "yes")
             return web.json_response(await self.evaluate_status(force_image_check=force_img))
+
+        @routes.get("/remote/setup/endpoint/rollout-status")
+        async def endpoint_rollout_status(request: web.Request) -> web.Response:
+            op_id = request.rel_url.query.get("op_id") or None
+            return web.json_response(await self.get_rollout_status(op_id=op_id))
 
         @routes.post("/remote/setup/endpoint/update-image")
         async def update_endpoint_image(request: web.Request) -> web.Response:

@@ -36,6 +36,7 @@ from comfyui_remote.media import MediaManager
 from comfyui_remote.metadata_sync import MetadataSyncService
 from comfyui_remote.model_downloader import RemoteModelDownloader
 from comfyui_remote.node_manager import LocalNodeManager
+from comfyui_remote.operations import OperationsStore
 from comfyui_remote.protocol import (
     encode_binary_preview,
     encode_binary_preview_with_metadata,
@@ -313,6 +314,7 @@ class ComfyRemoteServer:
             metadata=self.metadata,
             control_client=self.control,
         )
+        self.ops_store = OperationsStore(config.server.data_dir / "active_ops.json")
         self.setup_manager = SetupManager(
             get_config=lambda: self.config,
             get_storage=lambda: self.storage,
@@ -321,12 +323,15 @@ class ComfyRemoteServer:
             get_metadata=lambda: self.metadata,
             on_reconfigure=self.reconfigure,
             on_soft_reboot=self._handle_soft_reboot,
+            ops_store=self.ops_store,
         )
         self.local_extensions = LocalExtensionsService(
             get_config=lambda: self.config,
             get_storage=lambda: self.storage,
             get_metadata=lambda: self.metadata,
             get_node_manager=lambda: self.node_manager,
+            get_control=lambda: self.control,
+            ops_store=self.ops_store,
             on_soft_reboot=self._handle_soft_reboot,
         )
         self.log_handler = RingBufferLogHandler(maxlen=500)
@@ -465,6 +470,13 @@ class ComfyRemoteServer:
 
     async def _on_startup(self, app: web.Application) -> None:
         await self.executor.start()
+        if self.runpod.configured:
+            try:
+                resumed = await self.local_extensions.resume_active_ops()
+                if resumed:
+                    logger.info("Resumed %d in-flight local extension install(s) from active_ops.json", resumed)
+            except Exception as exc:
+                logger.warning("Failed resuming active local extension ops: %s", exc)
         if self.config.server.auto_sync_on_startup and self.storage.configured:
             skip_reason: str | None = None
             if (
@@ -496,6 +508,7 @@ class ComfyRemoteServer:
     async def _on_cleanup(self, app: web.Application) -> None:
         await self.executor.stop()
         await self.node_manager.stop()
+        await self.local_extensions.stop()
         await self.model_downloader.stop()
         for ws in list(self.sockets.values()):
             if not ws.closed:
