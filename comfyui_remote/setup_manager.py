@@ -1083,12 +1083,13 @@ class SetupManager:
                 elif summary.get("initializing", 0) > 0:
                     state["phase"] = "initializing"
                     elapsed = float(state.get("elapsed_seconds", 0.0))
-                    # Smoothly advance from 25% -> 65% during image pull/unpack
-                    est = min(65, 25 + int((elapsed / 120.0) * 40))
+                    # Smoothly advance from 20% -> 65% during a typical 2-6 min first pull
+                    est = min(65, 20 + int((elapsed / 360.0) * 45))
                     state["percent"] = max(int(state.get("percent", 0)), est)
                     state["message"] = f"Cold-starting Serverless worker{gpu_suffix} (pulling/unpacking container image)…"
                     state["detail"] = (
-                        "First-ever pull of a fresh image takes ~1–2.5 min; cached/FlashBoot starts take ~10–30s."
+                        "First-ever pull of an uncached image typically takes ~2–6 min (we wait up to 10 min); "
+                        "later FlashBoot starts take ~10–30s."
                     )
                 elif summary.get("idle", 0) > 0:
                     state["phase"] = "queued"
@@ -1161,7 +1162,8 @@ class SetupManager:
                 self._introspect_progress["percent"] = max(self._introspect_progress["percent"], 20)
                 self._introspect_progress["message"] = "Job queued on RunPod — provisioning Serverless GPU worker…"
                 self._introspect_progress["detail"] = (
-                    "First cold start pulls the worker image (~1–2.5 min); warm/FlashBoot starts take ~10–30s."
+                    "First cold start pulls the worker image (~2–6 min; we wait up to 10 min); "
+                    "warm/FlashBoot starts take ~10–30s."
                 )
             elif phase == "running":
                 self._introspect_progress["percent"] = max(self._introspect_progress["percent"], 72)
@@ -1178,7 +1180,7 @@ class SetupManager:
 
         try:
             if action == "introspect":
-                timeout = float(body.get("timeout", 360.0))
+                timeout = float(body.get("timeout", 600.0))
                 result = await metadata.trigger_remote_introspect(
                     timeout_seconds=timeout,
                     on_progress=_on_progress,
@@ -1378,4 +1380,11 @@ class SetupManager:
             except ValueError as exc:
                 return web.json_response({"error": str(exc)}, status=400)
             except Exception as exc:
-                return web.json_response({"error": str(exc)}, status=502)
+                payload: dict[str, Any] = {"error": str(exc)}
+                err_kind = getattr(exc, "error_kind", None)
+                err_details = getattr(exc, "error_details", None)
+                if err_kind:
+                    payload["error_kind"] = err_kind
+                if err_details:
+                    payload["error_details"] = err_details
+                return web.json_response(payload, status=502)

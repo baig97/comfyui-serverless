@@ -605,7 +605,10 @@ async function apiJson(path, opts = {}) {
     data = {};
   }
   if (!res.ok) {
-    throw new Error(data.error || data.message || `Request failed (HTTP ${res.status})`);
+    const err = new Error(data.error || data.message || `Request failed (HTTP ${res.status})`);
+    err.data = data;
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -632,6 +635,7 @@ class RemoteSetupUI {
     this.overviewSelectedPools = new Set();
     this.driftDismissed = false;
     this.introspectProgress = null;
+    this.introspectError = null;
     this._introspectStartMs = 0;
     this._introspectPollTimer = null;
     this._introspectTickTimer = null;
@@ -1733,44 +1737,121 @@ class RemoteSetupUI {
     const step = this.findStep("metadata_sync");
     const volumeHasMeta = Boolean(step?.details?.volume_has_meta);
     const showProgress = this.busy && this.activeStep === "metadata_sync";
+    const errInfo = !this.busy ? this.introspectError : null;
+    const errKind = errInfo?.error_kind || null;
+    const isStillRunning = errKind === "still_running";
+    const isQueuedTimeout = errKind === "queued_timeout";
+
+    let recoveryHtml = "";
+    if (errInfo) {
+      const esc = (s) =>
+        String(s ?? "")
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+      const det = errInfo.error_details || {};
+      const techLines = [];
+      if (det.job_id) techLines.push(`Job ID: ${det.job_id}`);
+      if (det.status) techLines.push(`Status: ${det.status}`);
+      if (det.worker_id) techLines.push(`Worker: ${det.worker_id}`);
+      if (det.delay_seconds != null) techLines.push(`Cold-start wait: ${det.delay_seconds}s`);
+      const techHtml = techLines.length
+        ? `<details class="cr-details" style="margin-top:6px;"><summary>Technical details</summary><div class="cr-hint" style="margin-top:4px; font-family:monospace;">${esc(techLines.join(" · "))}</div></details>`
+        : "";
+
+      if (isStillRunning) {
+        recoveryHtml = `
+          <div class="cr-alert cr-alert-warn">
+            <strong>Your worker started and is likely finishing up</strong>
+            <div style="margin-top:4px;">${esc(errInfo.message)}</div>
+            <div style="margin-top:6px; font-size:12px;">Do <strong>not</strong> purge the queue yet. If Sync says nothing is on the volume yet, wait another 15s and click Sync again.</div>
+            ${techHtml}
+          </div>
+        `;
+      } else if (isQueuedTimeout) {
+        recoveryHtml = `
+          <div class="cr-alert cr-alert-warn">
+            <strong>Still waiting for a GPU or image pull</strong>
+            <div style="margin-top:4px;">${esc(errInfo.message)}</div>
+            <ul class="cr-drift-list" style="margin-top:6px;">
+              <li><strong>Retry Introspection</strong> if the image was nearly done pulling.</li>
+              <li><strong>Sync from Volume (0 GPU)</strong> if a previous run already finished writing metadata.</li>
+              <li><strong>Purge Queue</strong> if jobs look stuck waiting on RunPod.</li>
+            </ul>
+            ${techHtml}
+          </div>
+        `;
+      } else {
+        recoveryHtml = `
+          <div class="cr-alert cr-alert-err">
+            <strong>Introspection didn't complete</strong>
+            <div style="margin-top:4px;">${esc(errInfo.message)}</div>
+            <div style="margin-top:6px; font-size:12px;">Try clicking <strong>Purge Queue</strong> and retrying, or check your endpoint logs in the RunPod Console.</div>
+            ${techHtml}
+          </div>
+        `;
+      }
+    }
 
     body.innerHTML = `
       <div class="cr-alert cr-alert-info">
         ${step?.message || "Sync node definitions and custom node UI extensions from your RunPod worker."}
       </div>
       <div id="cr-introspect-progress-slot">${showProgress ? this.buildProgressHtml() : ""}</div>
+      ${recoveryHtml}
       <div class="cr-eta-box">
         <strong>What to expect (typical bootstrap timing):</strong>
         <ul>
-          <li><strong>First-ever cold start (uncached image):</strong> ~1–2.5 min while RunPod pulls & unpacks the worker image onto a GPU host, then ~10–20s to boot ComfyUI and snapshot <code>/object_info</code>.</li>
+          <li><strong>First-ever cold start (uncached image):</strong> ~2–6 min while RunPod pulls & unpacks the worker image onto a GPU host (we wait up to <strong>10 min</strong>), then ~10–25s to snapshot <code>/object_info</code>.</li>
           <li><strong>Subsequent cold starts (cached / FlashBoot):</strong> ~10–30 sec.</li>
           <li><strong>Future local startups:</strong> ~1–2 sec via S3 at <strong>$0 GPU cost</strong>.</li>
         </ul>
       </div>
     `;
-    this.renderErrorBanner(body);
+    // Only render the generic error banner when we aren't showing the structured recovery card
+    if (!errInfo) {
+      this.renderErrorBanner(body);
+    } else if (this.infoMsg) {
+      const infoDiv = document.createElement("div");
+      infoDiv.className = "cr-alert cr-alert-ok";
+      infoDiv.textContent = this.infoMsg;
+      body.prepend(infoDiv);
+    }
 
-    const purgeBtnHtml =
-      this.errorMsg && !this.busy
-        ? `<button type="button" class="cr-btn" id="cr-meta-purge" title="Clear stuck queued jobs on RunPod">Purge Queue</button>`
-        : "";
+    const showPurge = Boolean(this.errorMsg || errInfo) && !this.busy && !isStillRunning;
+    const purgeBtnHtml = showPurge
+      ? `<button type="button" class="cr-btn" id="cr-meta-purge" title="Clear stuck queued jobs on RunPod">Purge Queue</button>`
+      : "";
+
+    const syncPrimary = isStillRunning || volumeHasMeta;
+    const syncCls = syncPrimary ? "cr-btn cr-btn-primary" : "cr-btn";
+    const introCls = syncPrimary ? "cr-btn" : "cr-btn cr-btn-primary";
+    const introLabel = this.busy
+      ? `<span class="cr-spinner cr-spinner-sm"></span>Syncing…`
+      : errInfo
+        ? "Retry Introspection (GPU)"
+        : volumeHasMeta
+          ? "Re-run Introspection (GPU)"
+          : "Run Initial Introspection (GPU)";
 
     footer.innerHTML = `
       <div style="display:flex; gap:8px;">
-        <button type="button" class="cr-btn" id="cr-meta-sync" ${this.busy ? "disabled" : ""}>
+        <button type="button" class="${syncCls}" id="cr-meta-sync" ${this.busy ? "disabled" : ""}>
           Sync from Volume (0 GPU)
         </button>
         ${purgeBtnHtml}
       </div>
-      <button type="button" class="cr-btn cr-btn-primary" id="cr-meta-intro" ${this.busy ? "disabled" : ""}>
-        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Syncing…` : volumeHasMeta ? "Re-run Introspection (GPU)" : "Run Initial Introspection (GPU)"}
+      <button type="button" class="${introCls}" id="cr-meta-intro" ${this.busy ? "disabled" : ""}>
+        ${introLabel}
       </button>
     `;
     footer.querySelector("#cr-meta-sync").addEventListener("click", async () => {
+      this.introspectError = null;
       this.startIntrospectPolling("sync");
       await this.submitStep("/api/remote/setup/step/introspect", { action: "sync" }, "Syncing from Network Volume via S3…");
     });
     footer.querySelector("#cr-meta-intro").addEventListener("click", async () => {
+      this.introspectError = null;
       this.startIntrospectPolling("introspect");
       await this.submitStep("/api/remote/setup/step/introspect", { action: "introspect" }, "Running initial RunPod introspection…");
     });
@@ -1780,6 +1861,7 @@ class RemoteSetupUI {
       try {
         await apiJson("/api/remote/setup/step/introspect/purge", { method: "POST" });
         this.errorMsg = "";
+        this.introspectError = null;
         this.infoMsg = "RunPod queue purged. You can retry introspection whenever ready.";
         this.renderModal();
       } catch (err) {
@@ -1802,6 +1884,7 @@ class RemoteSetupUI {
       });
       this.stopIntrospectPolling();
       this.introspectProgress = null;
+      this.introspectError = null;
       this.status = updated;
       this.updatePill();
       if (this.status.ready) {
@@ -1817,6 +1900,13 @@ class RemoteSetupUI {
     } catch (err) {
       this.stopIntrospectPolling();
       this.errorMsg = err.message;
+      if (this.activeStep === "metadata_sync") {
+        this.introspectError = {
+          message: err.message,
+          error_kind: err.data?.error_kind || "generic",
+          error_details: err.data?.error_details || null,
+        };
+      }
       this.renderModal();
     } finally {
       this.stopIntrospectPolling();

@@ -483,10 +483,16 @@ class MetadataSyncService:
 
     async def trigger_remote_introspect(
         self,
-        timeout_seconds: float = 360.0,
+        timeout_seconds: float = 600.0,
+        exec_timeout_seconds: float = 180.0,
         on_progress: Callable[[dict[str, Any]], Any] | None = None,
     ) -> dict[str, Any]:
-        """Run a RunPod `introspect` job on a GPU worker and then pull `_meta` via S3."""
+        """Run a RunPod `introspect` job on a GPU worker and then pull `_meta` via S3.
+
+        Decouples queue/cold-start wait (`timeout_seconds`, default 10 min) from active
+        execution timeout (`exec_timeout_seconds`, default 3 min) so a slow first-ever
+        image pull does not eat the worker's execution budget.
+        """
         if self.runpod_client is None or not self.runpod_client.configured:
             raise RuntimeError("RunPod client is not configured for remote introspection.")
 
@@ -508,6 +514,7 @@ class MetadataSyncService:
         resp = await self.runpod_client.run({"mode": "introspect", "write_to_volume": True})
         status = str(resp.get("status") or "IN_QUEUE").upper()
         job_id = resp.get("id")
+        in_progress_since: float | None = time.monotonic() if status == "IN_PROGRESS" else None
         await _emit(
             "running" if status == "IN_PROGRESS" else "queued",
             job_id=job_id,
@@ -515,11 +522,21 @@ class MetadataSyncService:
         )
 
         if status in ("IN_QUEUE", "IN_PROGRESS") and job_id:
-            deadline = started + timeout_seconds
-            while time.monotonic() < deadline:
+            queue_deadline = started + timeout_seconds
+            while True:
+                now = time.monotonic()
+                if in_progress_since is None:
+                    if now >= queue_deadline:
+                        break
+                else:
+                    if now >= in_progress_since + exec_timeout_seconds:
+                        break
+
                 await asyncio.sleep(2.0)
                 resp = await self.runpod_client.status(job_id)
                 status = str(resp.get("status") or "").upper()
+                if status == "IN_PROGRESS" and in_progress_since is None:
+                    in_progress_since = time.monotonic()
                 await _emit(
                     "running" if status == "IN_PROGRESS" else "queued",
                     job_id=job_id,
@@ -530,13 +547,50 @@ class MetadataSyncService:
 
         if status != "COMPLETED":
             err_detail = resp.get("error") if isinstance(resp, dict) else None
-            msg = (
-                f"Introspect job failed ({status}): {err_detail}"
-                if err_detail
-                else f"Introspect job did not complete within {int(timeout_seconds)}s (status={status}): {resp}"
+            delay_ms = resp.get("delayTime") if isinstance(resp, dict) else None
+            delay_sec = round(float(delay_ms) / 1000.0) if isinstance(delay_ms, (int, float)) else None
+            worker_id = resp.get("workerId") if isinstance(resp, dict) else None
+
+            if status == "IN_PROGRESS":
+                error_kind = "still_running"
+                msg = (
+                    "The RunPod worker started and is likely still finishing up. "
+                    "Wait ~15–20 seconds and click 'Sync from Volume (0 GPU)' before retrying."
+                )
+            elif status == "IN_QUEUE":
+                error_kind = "queued_timeout"
+                mins = max(1, round(timeout_seconds / 60))
+                msg = (
+                    f"Still waiting for a GPU slot or first-time image pull after {mins} min. "
+                    "You can retry, check 'Sync from Volume (0 GPU)', or purge the queue if it stays stuck."
+                )
+            else:
+                error_kind = "worker_failed"
+                msg = (
+                    f"Introspection failed on RunPod ({status}): {err_detail}"
+                    if err_detail
+                    else f"Introspection stopped with status {status}."
+                )
+
+            tech = {
+                "job_id": job_id,
+                "status": status,
+                "worker_id": worker_id,
+                "delay_seconds": delay_sec,
+                "raw": resp,
+            }
+            await _emit(
+                "error",
+                job_id=job_id,
+                job_status=status,
+                error=msg,
+                error_kind=error_kind,
+                error_details=tech,
             )
-            await _emit("error", job_id=job_id, job_status=status, error=msg)
-            raise RuntimeError(msg)
+            exc = RuntimeError(msg)
+            setattr(exc, "error_kind", error_kind)
+            setattr(exc, "error_details", tech)
+            raise exc
 
         await _emit("syncing", job_id=job_id, job_status=status)
         sync_result = await self.sync_from_volume(force=True)

@@ -203,3 +203,68 @@ async def test_source_binding_and_clear_deployment_cache(tmp_path: Path) -> None
     assert not svc.extensions_dir.exists()
     # User workflows must remain untouched
     assert user_wf.read_text(encoding="utf-8") == '{"keep": true}'
+
+
+async def test_introspect_decouples_queue_wait_and_reports_friendly_error_kind(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import inspect
+    from comfyui_remote.metadata_sync import MetadataSyncService
+
+    sig = inspect.signature(MetadataSyncService.trigger_remote_introspect)
+    assert sig.parameters["timeout_seconds"].default == 600.0
+
+    class _FakeRunPod:
+        configured = True
+
+        def __init__(self, statuses: list[dict[str, object]]) -> None:
+            self._statuses = list(statuses)
+
+        async def run(self, payload: dict[str, object]) -> dict[str, object]:
+            return {"id": "job-intro-1", "status": "IN_QUEUE"}
+
+        async def status(self, job_id: str) -> dict[str, object]:
+            return self._statuses.pop(0) if len(self._statuses) > 1 else self._statuses[0]
+
+    # Avoid real 2s sleeps during test
+    async def _fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr("comfyui_remote.metadata_sync.asyncio.sleep", _fast_sleep)
+
+    cfg = RemoteConfig(
+        runpod=RunPodConfig(endpoint_id="ep-1"),
+        volume=VolumeS3Config(volume_id="vol-1", local_volume_root=str(tmp_path / "v")),
+        server=ServerConfig(data_dir=tmp_path / "d"),
+    )
+    storage = LocalVolumeStorage(tmp_path / "v")
+
+    # Case 1: Worker enters IN_PROGRESS and is still running past exec_timeout -> `still_running`
+    svc1 = MetadataSyncService(
+        cfg,
+        storage,
+        runpod_client=_FakeRunPod(
+            [{"id": "job-intro-1", "status": "IN_PROGRESS", "delayTime": 359040, "workerId": "w-9"}]
+        ),
+    )
+    try:
+        await svc1.trigger_remote_introspect(timeout_seconds=5.0, exec_timeout_seconds=0.0)
+        raise AssertionError("Expected RuntimeError")
+    except RuntimeError as exc:
+        assert getattr(exc, "error_kind", None) == "still_running"
+        assert "Sync from Volume (0 GPU)" in str(exc)
+        assert getattr(exc, "error_details", {}).get("worker_id") == "w-9"
+        assert getattr(exc, "error_details", {}).get("delay_seconds") == 359
+
+    # Case 2: Stuck IN_QUEUE past queue timeout -> `queued_timeout`
+    svc2 = MetadataSyncService(
+        cfg,
+        storage,
+        runpod_client=_FakeRunPod([{"id": "job-intro-2", "status": "IN_QUEUE"}]),
+    )
+    try:
+        await svc2.trigger_remote_introspect(timeout_seconds=0.0, exec_timeout_seconds=1.0)
+        raise AssertionError("Expected RuntimeError")
+    except RuntimeError as exc:
+        assert getattr(exc, "error_kind", None) == "queued_timeout"
+        assert "purge the queue" in str(exc).lower()
