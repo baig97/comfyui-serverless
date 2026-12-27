@@ -458,6 +458,27 @@ class ComfyRemoteServer:
     async def _on_startup(self, app: web.Application) -> None:
         await self.executor.start()
         if self.config.server.auto_sync_on_startup and self.storage.configured:
+            skip_reason: str | None = None
+            if (
+                not self.config.volume.local_volume_root
+                and self.config.runpod.api_key
+                and self.config.volume.volume_id
+            ):
+                try:
+                    volumes = await self.control.list_network_volumes()
+                    vol_ids = {v["id"] for v in volumes}
+                    if self.config.volume.volume_id not in vol_ids:
+                        skip_reason = (
+                            f"Configured Network Volume '{self.config.volume.volume_id}' was not found on RunPod; "
+                            "skipping startup S3 sync (open the UI to reconcile in the Setup Wizard)."
+                        )
+                except Exception as exc:
+                    logger.debug("Startup RunPod volume check skipped: %s", exc)
+
+            if skip_reason:
+                logger.warning(skip_reason)
+                return
+
             try:
                 summary = await self.metadata.sync_from_volume(force=True)
                 logger.info("Startup volume sync complete: %s", summary)

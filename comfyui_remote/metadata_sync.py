@@ -22,6 +22,7 @@ import json
 import logging
 import mimetypes
 import os
+import shutil
 import tarfile
 import time
 from io import BytesIO
@@ -281,6 +282,8 @@ def _is_image_filename(name: str) -> bool:
 class MetadataSyncService:
     """Manages local metadata cache and live S3 model discovery."""
 
+    SOURCE_BINDING_FILE = "source_binding.json"
+
     META_JSON_FILES = (
         "manifest",
         "object_info",
@@ -311,6 +314,7 @@ class MetadataSyncService:
         self.meta_dir.mkdir(parents=True, exist_ok=True)
 
         self._meta_cache: dict[str, Any] = {}
+        self._source_binding: dict[str, Any] | None = None
         self._model_files: dict[str, list[dict[str, Any]]] = {}
         self._model_cache_ts: float = 0.0
         self._input_files: list[str] = []
@@ -336,9 +340,75 @@ class MetadataSyncService:
                     self._meta_cache[name] = json.loads(path.read_text(encoding="utf-8"))
                 except Exception as exc:
                     logger.warning("Failed reading cached %s: %s", path, exc)
+        binding_path = self.meta_dir / self.SOURCE_BINDING_FILE
+        if binding_path.is_file():
+            try:
+                loaded = json.loads(binding_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self._source_binding = loaded
+            except Exception as exc:
+                logger.warning("Failed reading %s: %s", binding_path, exc)
 
-    def has_remote_snapshot(self) -> bool:
-        return "object_info" in self._meta_cache and bool(self._meta_cache["object_info"])
+    def get_source_binding(self) -> dict[str, Any] | None:
+        return dict(self._source_binding) if isinstance(self._source_binding, dict) else None
+
+    def _record_source_binding(self) -> None:
+        binding = {
+            "volume_id": (self.config.volume.volume_id or "").strip(),
+            "endpoint_id": (self.config.runpod.endpoint_id or "").strip(),
+            "synced_at": int(time.time()),
+        }
+        self._source_binding = binding
+        try:
+            (self.meta_dir / self.SOURCE_BINDING_FILE).write_text(
+                json.dumps(binding, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.warning("Failed writing %s: %s", self.SOURCE_BINDING_FILE, exc)
+
+    def has_cached_deployment_meta(self) -> bool:
+        """True if local deployment-specific metadata files exist in memory or on disk."""
+        if self._meta_cache:
+            return True
+        if any((self.meta_dir / f"{name}.json").is_file() for name in self.META_JSON_FILES):
+            return True
+        return self.extensions_dir.is_dir() and any(self.extensions_dir.iterdir())
+
+    def clear_deployment_cache(self) -> None:
+        """Clear deployment-bound `_meta/` files, extensions bundle, and in-memory caches.
+
+        Preserves local user data (`user/`, `state.db`, `input/`, `output/`) and credentials.
+        """
+        self._meta_cache.clear()
+        self._source_binding = None
+        self._model_files.clear()
+        self._model_cache_ts = 0.0
+        self._input_files.clear()
+        self._input_cache_ts = 0.0
+
+        for name in (*self.META_JSON_FILES, "source_binding"):
+            path = self.meta_dir / f"{name}.json"
+            if path.is_file():
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    logger.warning("Failed deleting cached %s: %s", path, exc)
+
+        if self.extensions_dir.is_dir():
+            try:
+                shutil.rmtree(self.extensions_dir)
+            except OSError as exc:
+                logger.warning("Failed deleting cached %s: %s", self.extensions_dir, exc)
+
+    def has_remote_snapshot(self, expected_volume_id: str | None = None) -> bool:
+        if not ("object_info" in self._meta_cache and bool(self._meta_cache["object_info"])):
+            return False
+        if expected_volume_id:
+            binding = self._source_binding or {}
+            bound_vol = str(binding.get("volume_id") or "").strip()
+            if bound_vol and bound_vol != expected_volume_id.strip():
+                return False
+        return True
 
     def get_manifest(self) -> dict[str, Any] | None:
         return self._meta_cache.get("manifest")
@@ -375,6 +445,9 @@ class MetadataSyncService:
                     pass
                 except Exception as exc:
                     logger.warning("Failed syncing %s: %s", tar_key, exc)
+
+                if "object_info" in synced_files:
+                    self._record_source_binding()
 
             await self._refresh_models_locked(force=force)
             await self._refresh_inputs_locked(force=force)

@@ -19,7 +19,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from aiohttp import web
 
@@ -97,6 +97,41 @@ def persist_env_updates(env_path: Path, updates: dict[str, str]) -> Path:
 
     for key, val in updates.items():
         os.environ[key] = val
+
+    return env_path
+
+
+def remove_env_keys(env_path: Path, keys: Iterable[str]) -> Path:
+    """Atomically remove specific keys from `.env` (preserving comments/other vars) with 0600 permissions."""
+    key_set = {k.strip() for k in keys if k and k.strip()}
+    if not key_set:
+        return env_path.expanduser().resolve()
+
+    env_path = env_path.expanduser().resolve()
+    if env_path.is_file():
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+        new_lines = [
+            line
+            for line in existing_lines
+            if not ((m := _ENV_KEY_RE.match(line)) and m.group(1) in key_set)
+        ]
+        content = ("\n".join(new_lines) + "\n") if new_lines else ""
+        fd, tmp = tempfile.mkstemp(dir=str(env_path.parent), prefix=".env_tmp_")
+        try:
+            os.chmod(tmp, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.replace(tmp, env_path)
+            os.chmod(env_path, 0o600)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    for key in key_set:
+        os.environ.pop(key, None)
 
     return env_path
 
@@ -374,7 +409,20 @@ class SetupManager:
 
         # --- Level 4: Serverless Endpoint ---
         endpoint_ok = False
+        ep_match: dict[str, Any] | None = None
+        control_list_ok = False
         if not api_key_ok or not volume_ok:
+            # Even when the volume is missing, still query endpoints once so drift
+            # detection can report a deleted endpoint in the same dialog.
+            if api_key_ok and cfg.runpod.endpoint_id:
+                try:
+                    all_eps = await control.list_endpoints()
+                    control_list_ok = True
+                    ep_match = next(
+                        (ep for ep in all_eps if ep["id"] == cfg.runpod.endpoint_id), None
+                    )
+                except Exception as exc:
+                    logger.debug("Could not list endpoints via control API: %s", exc)
             steps.append(
                 {
                     "id": "serverless_endpoint",
@@ -397,8 +445,6 @@ class SetupManager:
                 }
             )
         else:
-            ep_match: dict[str, Any] | None = None
-            control_list_ok = False
             try:
                 all_eps = await control.list_endpoints()
                 control_list_ok = True
@@ -469,8 +515,34 @@ class SetupManager:
                         }
                     )
 
+        # --- Cloud-vs-Local Deployment Drift Detection ---
+        drift = self._compute_drift(
+            cfg=cfg,
+            metadata=metadata,
+            local_vol_mode=local_vol_mode,
+            api_key_ok=api_key_ok,
+            volume_ok=volume_ok,
+            control_endpoints_ok=control_list_ok,
+            ep_match=ep_match,
+        )
+
         # --- Level 5: Worker Node Schema Sync ---
         meta_ok = False
+        binding = metadata.get_source_binding() or {}
+        bound_vol = str(binding.get("volume_id") or "").strip()
+        snapshot_matches_volume = metadata.has_remote_snapshot(
+            expected_volume_id=None if local_vol_mode else cfg.volume.volume_id
+        )
+        # If local cache has no provenance file (legacy upgrade), only trust it when
+        # the configured volume itself isn't drifted/replaced.
+        if (
+            snapshot_matches_volume
+            and not local_vol_mode
+            and not bound_vol
+            and drift["flags"]["clear_meta_cache"]
+        ):
+            snapshot_matches_volume = False
+
         if not s3_ok or not endpoint_ok:
             steps.append(
                 {
@@ -482,7 +554,7 @@ class SetupManager:
                     "details": {},
                 }
             )
-        elif metadata.has_remote_snapshot():
+        elif snapshot_matches_volume:
             meta_ok = True
             manifest = metadata.get_manifest() or {}
             steps.append(
@@ -492,7 +564,7 @@ class SetupManager:
                     "title": "Node Schema & Metadata Sync",
                     "status": "ok",
                     "message": f"Synced {manifest.get('node_count', 'remote')} node definitions.",
-                    "details": {"manifest": manifest},
+                    "details": {"manifest": manifest, "source_binding": binding or None},
                 }
             )
         else:
@@ -530,7 +602,137 @@ class SetupManager:
             "completed_count": completed_count,
             "total_steps": len(steps),
             "steps": steps,
+            "drift": drift,
             "config": self._safe_config_summary(),
+        }
+
+    @staticmethod
+    def _compute_drift(
+        *,
+        cfg: RemoteConfig,
+        metadata: MetadataSyncService,
+        local_vol_mode: bool,
+        api_key_ok: bool,
+        volume_ok: bool,
+        control_endpoints_ok: bool,
+        ep_match: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Compare local deployment bindings & `_meta` cache against live RunPod state."""
+        items: list[dict[str, Any]] = []
+        clear_volume = False
+        clear_endpoint = False
+        clear_meta_cache = False
+
+        if local_vol_mode or not api_key_ok:
+            return {
+                "detected": False,
+                "items": [],
+                "flags": {
+                    "clear_volume": False,
+                    "clear_endpoint": False,
+                    "clear_meta_cache": False,
+                },
+                "clears": [],
+                "preserves": [],
+            }
+
+        target_vol_id = cfg.volume.volume_id.strip()
+        target_ep_id = cfg.runpod.endpoint_id.strip()
+
+        if target_vol_id and not volume_ok:
+            clear_volume = True
+            items.append(
+                {
+                    "kind": "volume_missing",
+                    "configured": target_vol_id,
+                    "label": f"Network Volume '{target_vol_id}' no longer exists on RunPod.",
+                }
+            )
+
+        if target_ep_id and control_endpoints_ok and ep_match is None:
+            clear_endpoint = True
+            items.append(
+                {
+                    "kind": "endpoint_missing",
+                    "configured": target_ep_id,
+                    "label": f"Serverless Endpoint '{target_ep_id}' no longer exists on RunPod.",
+                }
+            )
+        elif (
+            target_vol_id
+            and volume_ok
+            and ep_match is not None
+            and ep_match.get("network_volume_id")
+            and ep_match["network_volume_id"] != target_vol_id
+        ):
+            clear_endpoint = True
+            items.append(
+                {
+                    "kind": "volume_endpoint_mismatch",
+                    "configured": target_ep_id,
+                    "mounted_volume_id": ep_match["network_volume_id"],
+                    "label": (
+                        f"Serverless Endpoint '{target_ep_id}' mounts volume "
+                        f"'{ep_match['network_volume_id']}' instead of '{target_vol_id}'."
+                    ),
+                }
+            )
+
+        if metadata.has_cached_deployment_meta():
+            binding = metadata.get_source_binding() or {}
+            bound_vol = str(binding.get("volume_id") or "").strip()
+            bound_ep = str(binding.get("endpoint_id") or "").strip()
+            stale_reason: str | None = None
+
+            if clear_volume:
+                stale_reason = (
+                    f"Local node & model cache belongs to missing volume '{bound_vol or target_vol_id}'."
+                )
+            elif bound_vol and target_vol_id and bound_vol != target_vol_id:
+                stale_reason = (
+                    f"Local node & model cache belongs to volume '{bound_vol}', not '{target_vol_id}'."
+                )
+            elif clear_endpoint and bound_ep and bound_ep == target_ep_id:
+                stale_reason = (
+                    f"Local node & model cache belongs to missing endpoint '{bound_ep}'."
+                )
+
+            if stale_reason:
+                clear_meta_cache = True
+                items.append(
+                    {
+                        "kind": "meta_cache_stale",
+                        "cached_volume_id": bound_vol or None,
+                        "cached_endpoint_id": bound_ep or None,
+                        "label": stale_reason,
+                    }
+                )
+
+        clears: list[str] = []
+        if clear_volume:
+            clears.append(f"Selected volume ID ({target_vol_id})")
+        if clear_endpoint:
+            clears.append(f"Selected endpoint ID ({target_ep_id})")
+        if clear_meta_cache:
+            clears.append("Cached node schemas, custom JS bundle & model list")
+
+        preserves: list[str] = ["RunPod API key"]
+        if cfg.volume.access_key and cfg.volume.secret_key:
+            preserves.append("S3 access & secret keys")
+        if cfg.volume.volume_name or cfg.volume.region or cfg.runpod.default_worker_image:
+            preserves.append("Pre-fill hints (volume name, region, worker image)")
+        preserves.append("Saved workflows, settings & run history")
+
+        return {
+            "detected": bool(items),
+            "items": items,
+            "flags": {
+                "clear_volume": clear_volume,
+                "clear_endpoint": clear_endpoint,
+                "clear_meta_cache": clear_meta_cache,
+            },
+            "clears": clears,
+            "preserves": preserves,
         }
 
     # --- Dynamic Option Loaders (RunPod API v2 live catalog) ---
@@ -663,6 +865,7 @@ class SetupManager:
         else:
             raise ValueError(f"Unsupported volume action: {action!r}")
 
+        prev_vol_id = cfg.volume.volume_id.strip()
         region = vol["data_center"].lower() if vol.get("data_center") else cfg.volume.region
         s3_url = f"https://s3api-{region}.runpod.io" if region else ""
         persist_env_updates(
@@ -673,6 +876,8 @@ class SetupManager:
                 "RUNPOD_VOLUME_REGION": region,
             },
         )
+        if prev_vol_id != vol["id"]:
+            self._get_metadata().clear_deployment_cache()
         await self._on_reconfigure(
             {
                 "volume": {
@@ -1009,12 +1214,75 @@ class SetupManager:
             )
             raise
 
+    async def reset_deployment(self, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Selectively clear only stale deployment bindings and `_meta/` cache.
+
+        Always preserves account secrets (`RUNPOD_API_KEY`, S3 keys), pre-fill hints
+        (`RUNPOD_VOLUME_NAME`, `RUNPOD_VOLUME_REGION`, `RUNPOD_WORKER_IMAGE`),
+        and local user data (`user/`, `state.db`, `input/`, `output/`).
+        """
+        cfg = self._get_config()
+        payload = body or {}
+        has_explicit = any(
+            k in payload for k in ("clear_volume", "clear_endpoint", "clear_meta_cache")
+        )
+        if has_explicit:
+            clear_volume = bool(payload.get("clear_volume"))
+            clear_endpoint = bool(payload.get("clear_endpoint"))
+            clear_meta_cache = bool(payload.get("clear_meta_cache"))
+        else:
+            status_now = await self.evaluate_status()
+            flags = (status_now.get("drift") or {}).get("flags") or {}
+            clear_volume = bool(flags.get("clear_volume"))
+            clear_endpoint = bool(flags.get("clear_endpoint"))
+            clear_meta_cache = bool(flags.get("clear_meta_cache"))
+
+        keys_to_remove: list[str] = []
+        reconf_updates: dict[str, Any] = {}
+        if clear_volume:
+            keys_to_remove.append("RUNPOD_VOLUME_ID")
+            reconf_updates.setdefault("volume", {})["volume_id"] = ""
+        if clear_endpoint:
+            keys_to_remove.append("RUNPOD_ENDPOINT_ID")
+            reconf_updates.setdefault("runpod", {})["endpoint_id"] = ""
+
+        if keys_to_remove:
+            remove_env_keys(cfg.server.env_file_path, keys_to_remove)
+        if clear_meta_cache:
+            self._get_metadata().clear_deployment_cache()
+        if reconf_updates:
+            await self._on_reconfigure(reconf_updates)
+        if clear_meta_cache and self._on_soft_reboot is not None:
+            await self._on_soft_reboot()
+
+        status = await self.evaluate_status()
+        return {
+            "cleared": {
+                "volume_id": clear_volume,
+                "endpoint_id": clear_endpoint,
+                "meta_cache": clear_meta_cache,
+            },
+            **status,
+        }
+
     # --- Route registration ---
 
     def add_routes(self, routes: web.RouteTableDef) -> None:
         @routes.get("/remote/setup/status")
         async def setup_status(request: web.Request) -> web.Response:
             return web.json_response(await self.evaluate_status())
+
+        @routes.post("/remote/setup/reset-deployment")
+        async def reset_deployment(request: web.Request) -> web.Response:
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            try:
+                res = await self.reset_deployment(body if isinstance(body, dict) else {})
+                return web.json_response(res)
+            except Exception as exc:
+                return web.json_response({"error": str(exc)}, status=500)
 
         @routes.get("/remote/setup/options/volumes")
         async def volume_options(request: web.Request) -> web.Response:

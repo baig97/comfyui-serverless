@@ -16,7 +16,7 @@ from comfyui_remote.config import RemoteConfig, RunPodConfig, ServerConfig, Volu
 from comfyui_remote.runpod_client import RunPodAuthError
 from comfyui_remote.runpod_control import RunPodControlClient
 from comfyui_remote.server import ComfyRemoteServer
-from comfyui_remote.setup_manager import persist_env_updates
+from comfyui_remote.setup_manager import persist_env_updates, remove_env_keys
 from comfyui_remote.storage import LocalVolumeStorage
 
 
@@ -47,6 +47,30 @@ def test_persist_env_updates_preserves_comments_and_sets_0600(
 
     mode = stat.S_IMODE(env_file.stat().st_mode)
     assert mode == 0o600
+
+
+def test_remove_env_keys_preserves_comments_and_other_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# Header\nRUNPOD_API_KEY=rpa_keep\nRUNPOD_VOLUME_ID=vol_old\n"
+        "RUNPOD_VOLUME_NAME=comfyui-models\nRUNPOD_ENDPOINT_ID=ep_old\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RUNPOD_VOLUME_ID", "vol_old")
+    monkeypatch.setenv("RUNPOD_ENDPOINT_ID", "ep_old")
+    monkeypatch.setenv("RUNPOD_VOLUME_NAME", "comfyui-models")
+
+    remove_env_keys(env_file, ("RUNPOD_VOLUME_ID", "RUNPOD_ENDPOINT_ID"))
+
+    text = env_file.read_text(encoding="utf-8")
+    assert "# Header" in text
+    assert "RUNPOD_API_KEY=rpa_keep" in text
+    assert "RUNPOD_VOLUME_NAME=comfyui-models" in text
+    assert "RUNPOD_VOLUME_ID=" not in text
+    assert "RUNPOD_ENDPOINT_ID=" not in text
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
 
 
 class FakeRunPodPlatform:
@@ -647,5 +671,255 @@ async def test_e2e_five_step_setup_wizard_and_hot_reconfigure(
     assert after_del["current_step"] == "serverless_endpoint"
     ep_step = next(s for s in after_del["steps"] if s["id"] == "serverless_endpoint")
     assert ep_step["status"] == "missing"
+
+    await client.close()
+
+
+async def test_drift_detection_selective_reset_and_fresh_recovery(
+    aiohttp_server, aiohttp_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for k in (
+        "RUNPOD_API_KEY",
+        "RUNPOD_ENDPOINT_ID",
+        "RUNPOD_S3_ACCESS_KEY",
+        "RUNPOD_S3_SECRET_KEY",
+        "RUNPOD_VOLUME_ID",
+        "RUNPOD_VOLUME_NAME",
+        "RUNPOD_VOLUME_REGION",
+        "RUNPOD_WORKER_IMAGE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    vol_dir = tmp_path / "mock_s3_volume"
+    vol_dir.mkdir()
+    data_dir = tmp_path / "proxy_data"
+    env_file = tmp_path / ".env"
+
+    env_file.write_text(
+        "RUNPOD_API_KEY=rpa_live_secret_9999\n"
+        "RUNPOD_S3_ACCESS_KEY=user_s3_ok\n"
+        "RUNPOD_S3_SECRET_KEY=rps_s3_super_secret\n"
+        "RUNPOD_VOLUME_ID=vol_deleted_123\n"
+        "RUNPOD_VOLUME_NAME=my-comfy-vol\n"
+        "RUNPOD_VOLUME_REGION=eu-ro-1\n"
+        "RUNPOD_ENDPOINT_ID=ep_deleted_456\n"
+        "RUNPOD_WORKER_IMAGE=ghcr.io/baig97/comfyui-remote-worker:latest\n",
+        encoding="utf-8",
+    )
+
+    # Seed stale local `_meta/` cache tied to the deleted volume/endpoint + a user workflow
+    meta_dir = data_dir / "meta"
+    meta_dir.mkdir(parents=True)
+    (meta_dir / "object_info.json").write_text(
+        json.dumps({"SaveImage": {"input": {"required": {}}, "output": [], "output_node": True}}),
+        encoding="utf-8",
+    )
+    (meta_dir / "manifest.json").write_text(
+        json.dumps({"node_count": 1173}), encoding="utf-8"
+    )
+    (meta_dir / "source_binding.json").write_text(
+        json.dumps({"volume_id": "vol_deleted_123", "endpoint_id": "ep_deleted_456"}),
+        encoding="utf-8",
+    )
+    wf_file = data_dir / "user" / "default" / "workflows" / "keep_me.json"
+    wf_file.parent.mkdir(parents=True)
+    wf_file.write_text('{"saved": true}', encoding="utf-8")
+
+    platform = FakeRunPodPlatform(vol_dir, valid_api_key="rpa_live_secret_9999")
+    rp_srv = await aiohttp_server(platform.create_app())
+    base_url = f"http://{rp_srv.host}:{rp_srv.port}/v2"
+
+    s3_sync_calls = 0
+
+    class _TrackingMockS3(LocalVolumeStorage):
+        def __init__(self, vol_cfg: VolumeS3Config) -> None:
+            super().__init__(vol_dir)
+            self._vol_cfg = vol_cfg
+
+        async def get_bytes(self, key: str) -> bytes:
+            nonlocal s3_sync_calls
+            s3_sync_calls += 1
+            return await super().get_bytes(key)
+
+        async def health_check(self) -> dict[str, object]:
+            ok = (
+                self._vol_cfg.access_key == "user_s3_ok"
+                and self._vol_cfg.secret_key == "rps_s3_super_secret"
+                and bool(self._vol_cfg.volume_id)
+            )
+            return {"ok": ok, "backend": "mock_s3", "volume_id": self._vol_cfg.volume_id}
+
+    monkeypatch.setattr("comfyui_remote.server.create_storage_backend", lambda vc: _TrackingMockS3(vc))
+
+    cfg = RemoteConfig(
+        runpod=RunPodConfig(
+            api_key="rpa_live_secret_9999",
+            endpoint_id="ep_deleted_456",
+            default_worker_image="ghcr.io/baig97/comfyui-remote-worker:latest",
+            api_base_url=base_url,
+            control_api_base_url=base_url,
+            max_retries=0,
+        ),
+        volume=VolumeS3Config(
+            access_key="user_s3_ok",
+            secret_key="rps_s3_super_secret",
+            volume_id="vol_deleted_123",
+            volume_name="my-comfy-vol",
+            region="eu-ro-1",
+        ),
+        server=ServerConfig(
+            data_dir=data_dir,
+            env_file_path=env_file,
+            auto_sync_on_startup=True,
+        ),
+    )
+    proxy = ComfyRemoteServer(cfg)
+    client = await aiohttp_client(proxy.app)
+
+    # 1. Startup skipped hammering S3 against the deleted volume!
+    assert s3_sync_calls == 0
+
+    # 2. Status detects volume_missing, endpoint_missing, and meta_cache_stale
+    st = await (await client.get("/api/remote/setup/status")).json()
+    assert st["ready"] is False
+    assert st["current_step"] == "network_volume"
+    drift = st["drift"]
+    assert drift["detected"] is True
+    assert {item["kind"] for item in drift["items"]} == {
+        "volume_missing",
+        "endpoint_missing",
+        "meta_cache_stale",
+    }
+    assert drift["flags"] == {
+        "clear_volume": True,
+        "clear_endpoint": True,
+        "clear_meta_cache": True,
+    }
+
+    # 3. Selective reset removes ONLY stale IDs + `_meta/` cache, keeps secrets & pre-fill hints!
+    reset = await (await client.post("/api/remote/setup/reset-deployment", json={})).json()
+    assert reset["cleared"] == {
+        "volume_id": True,
+        "endpoint_id": True,
+        "meta_cache": True,
+    }
+    assert reset["drift"]["detected"] is False
+    assert reset["current_step"] == "network_volume"
+
+    env_after = env_file.read_text(encoding="utf-8")
+    assert "RUNPOD_API_KEY=rpa_live_secret_9999" in env_after
+    assert "RUNPOD_S3_ACCESS_KEY=user_s3_ok" in env_after
+    assert "RUNPOD_S3_SECRET_KEY=rps_s3_super_secret" in env_after
+    assert "RUNPOD_VOLUME_NAME=my-comfy-vol" in env_after
+    assert "RUNPOD_VOLUME_REGION=eu-ro-1" in env_after
+    assert "RUNPOD_WORKER_IMAGE=ghcr.io/baig97/comfyui-remote-worker:latest" in env_after
+    assert "RUNPOD_VOLUME_ID=" not in env_after
+    assert "RUNPOD_ENDPOINT_ID=" not in env_after
+    assert not (meta_dir / "object_info.json").exists()
+    assert wf_file.read_text(encoding="utf-8") == '{"saved": true}'
+
+    # 4. Pre-fill name still suggested in Step 2!
+    vol_opts = await (await client.get("/api/remote/setup/options/volumes")).json()
+    assert vol_opts["suggested_name"] == "my-comfy-vol"
+    assert vol_opts["default_data_center"] == "EU-RO-1"
+
+    # 5. Creating a new volume auto-passes Step 3 using the preserved S3 keys!
+    st_vol = await (
+        await client.post(
+            "/api/remote/setup/step/volume",
+            json={"action": "create", "name": "my-comfy-vol", "size": 50, "data_center": "EU-RO-1"},
+        )
+    ).json()
+    step_map = {s["id"]: s for s in st_vol["steps"]}
+    assert step_map["network_volume"]["status"] == "ok"
+    assert step_map["s3_credentials"]["status"] == "ok"
+    assert st_vol["current_step"] == "serverless_endpoint"
+
+    # 6. Creating a new endpoint leaves Step 5 properly `missing` (not falsely green!)
+    st_ep = await (
+        await client.post(
+            "/api/remote/setup/step/endpoint",
+            json={
+                "action": "create",
+                "name": "comfyui-fresh",
+                "image": "ghcr.io/baig97/comfyui-remote-worker:latest",
+                "gpu_pools": ["ADA_24"],
+            },
+        )
+    ).json()
+    assert st_ep["ready"] is False
+    assert st_ep["current_step"] == "metadata_sync"
+    ep_steps = {s["id"]: s for s in st_ep["steps"]}
+    assert ep_steps["metadata_sync"]["status"] == "missing"
+
+    await client.close()
+
+
+async def test_drift_volume_endpoint_mismatch_and_offline_safety(
+    aiohttp_server, aiohttp_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol_dir = tmp_path / "vol"
+    vol_dir.mkdir()
+    platform = FakeRunPodPlatform(vol_dir, valid_api_key="rpa_valid")
+    # Volume A exists, Endpoint mounts Volume B ("vol-other-1") -> mismatch!
+    platform.volumes.append(
+        {"id": "vol-a", "name": "vol-a", "size": 50, "dataCenter": "EU-RO-1", "type": "STANDARD"}
+    )
+    platform.endpoints.append(
+        {
+            "id": "ep-mismatch",
+            "name": "ep-mismatch",
+            "image": "img:latest",
+            "gpu": {"pools": ["ADA_24"], "count": 1},
+            "mounts": {"network": [{"volumeId": "vol-other-1"}]},
+            "workers": {"min": 0, "max": 1, "idleTimeout": 120},
+            "timeout": 1200000,
+        }
+    )
+    rp_srv = await aiohttp_server(platform.create_app())
+    base_url = f"http://{rp_srv.host}:{rp_srv.port}/v2"
+
+    class _OkS3(LocalVolumeStorage):
+        def __init__(self, vc: VolumeS3Config) -> None:
+            super().__init__(vol_dir)
+
+        async def health_check(self) -> dict[str, object]:
+            return {"ok": True, "backend": "mock_s3"}
+
+    monkeypatch.setattr("comfyui_remote.server.create_storage_backend", lambda vc: _OkS3(vc))
+
+    cfg = RemoteConfig(
+        runpod=RunPodConfig(
+            api_key="rpa_valid",
+            endpoint_id="ep-mismatch",
+            api_base_url=base_url,
+            control_api_base_url=base_url,
+            max_retries=0,
+        ),
+        volume=VolumeS3Config(
+            access_key="ak",
+            secret_key="sk",
+            volume_id="vol-a",
+            region="eu-ro-1",
+        ),
+        server=ServerConfig(
+            data_dir=tmp_path / "data",
+            env_file_path=tmp_path / ".env",
+            auto_sync_on_startup=False,
+        ),
+    )
+    proxy = ComfyRemoteServer(cfg)
+    client = await aiohttp_client(proxy.app)
+
+    st = await (await client.get("/api/remote/setup/status")).json()
+    assert st["drift"]["detected"] is True
+    assert any(i["kind"] == "volume_endpoint_mismatch" for i in st["drift"]["items"])
+    assert st["drift"]["flags"]["clear_volume"] is False
+    assert st["drift"]["flags"]["clear_endpoint"] is True
+
+    # Simulate RunPod API unreachable / auth failure -> NEVER falsely flag drift!
+    proxy.control.config.control_api_base_url = "http://127.0.0.1:1/v2"
+    st_offline = await (await client.get("/api/remote/setup/status")).json()
+    assert st_offline["drift"]["detected"] is False
 
     await client.close()

@@ -574,6 +574,21 @@ function injectStyles() {
       border-color: #60a5fa;
       color: #fff;
     }
+    .cr-drift-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .cr-drift-list {
+      margin: 4px 0 0 16px;
+      padding: 0;
+      font-size: 12px;
+      line-height: 1.5;
+      color: #cbd5e1;
+    }
+    .cr-drift-list li { margin-bottom: 3px; }
+    .cr-drift-clear { color: #fde68a; }
+    .cr-drift-keep { color: #86efac; }
   `;
   document.head.appendChild(style);
 }
@@ -615,6 +630,7 @@ class RemoteSetupUI {
     this.selectedPools = new Set();
     this.editingOverviewPools = false;
     this.overviewSelectedPools = new Set();
+    this.driftDismissed = false;
     this.introspectProgress = null;
     this._introspectStartMs = 0;
     this._introspectPollTimer = null;
@@ -663,8 +679,11 @@ class RemoteSetupUI {
     try {
       this.status = await apiJson("/api/remote/setup/status");
       this.updatePill();
-      if (!this.status.ready) {
-        this.activeStep = this.status.current_step || this.status.steps[0]?.id;
+      if (!this.status.ready || (!this.driftDismissed && this.status.drift?.detected)) {
+        this.activeStep =
+          !this.driftDismissed && this.status.drift?.detected
+            ? "__drift__"
+            : this.status.current_step || this.status.steps[0]?.id;
         if (autoOpenIfIncomplete && !this.modalOpen) {
           await this.openModal();
         }
@@ -693,6 +712,8 @@ class RemoteSetupUI {
     }
     if (stepOverride) {
       this.activeStep = stepOverride;
+    } else if (!this.driftDismissed && this.status?.drift?.detected) {
+      this.activeStep = "__drift__";
     } else if (this.status?.ready) {
       this.activeStep = "__overview__";
     } else {
@@ -787,10 +808,18 @@ class RemoteSetupUI {
     }
 
     const ready = Boolean(this.status?.ready);
-    const title = this.activeStep === "__overview__" ? "ComfyUI Remote Status" : "ComfyUI Remote Setup";
-    const subtitle = ready
-      ? "All RunPod Serverless checks passed — ready to execute workflows."
-      : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
+    const title =
+      this.activeStep === "__overview__"
+        ? "ComfyUI Remote Status"
+        : this.activeStep === "__drift__"
+          ? "Deployment Mismatch Detected"
+          : "ComfyUI Remote Setup";
+    const subtitle =
+      this.activeStep === "__drift__"
+        ? "Your local cache or deployment IDs don't match what is currently on RunPod."
+        : ready
+          ? "All RunPod Serverless checks passed — ready to execute workflows."
+          : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
 
     const chipsHtml = (this.status?.steps || [])
       .map((s) => {
@@ -846,7 +875,9 @@ class RemoteSetupUI {
       return;
     }
 
-    if (this.activeStep === "__overview__") {
+    if (this.activeStep === "__drift__") {
+      this.renderDriftDialog(body, footer);
+    } else if (this.activeStep === "__overview__") {
       this.renderOverview(body, footer);
     } else if (this.activeStep === "runpod_api_key") {
       this.renderApiKeyStep(body, footer);
@@ -859,6 +890,73 @@ class RemoteSetupUI {
     } else if (this.activeStep === "metadata_sync") {
       this.renderMetadataStep(body, footer);
     }
+  }
+
+  renderDriftDialog(body, footer) {
+    const drift = this.status?.drift || { items: [], flags: {}, clears: [], preserves: [] };
+    const esc = (s) =>
+      String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+
+    const mismatchItems = (drift.items || [])
+      .map((item) => `<li>${esc(item.label)}</li>`)
+      .join("");
+    const clearItems = (drift.clears || [])
+      .map((item) => `<li>${esc(item)}</li>`)
+      .join("");
+    const preserveItems = (drift.preserves || [])
+      .map((item) => `<li>${esc(item)}</li>`)
+      .join("");
+
+    body.innerHTML = `
+      <div class="cr-alert cr-alert-warn">
+        Local deployment state doesn't match your RunPod account. Clear only the stale deployment config and cache to start fresh?
+      </div>
+      <div class="cr-section-card">
+        <div class="cr-section-title"><span>What changed on RunPod</span></div>
+        <ul class="cr-drift-list">${mismatchItems}</ul>
+      </div>
+      <div class="cr-drift-grid">
+        <div class="cr-section-card">
+          <div class="cr-section-title"><span class="cr-drift-clear">Will be cleared</span></div>
+          <ul class="cr-drift-list">${clearItems || "<li>Nothing to clear</li>"}</ul>
+        </div>
+        <div class="cr-section-card">
+          <div class="cr-section-title"><span class="cr-drift-keep">Will be kept</span></div>
+          <ul class="cr-drift-list">${preserveItems}</ul>
+        </div>
+      </div>
+    `;
+    this.renderErrorBanner(body);
+
+    footer.innerHTML = `
+      <button type="button" class="cr-btn" id="cr-drift-keep" ${this.busy ? "disabled" : ""}>
+        Keep & Fix Manually
+      </button>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-drift-reset" ${this.busy ? "disabled" : ""}>
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Clearing…` : "Clear Stale Config & Start Fresh"}
+      </button>
+    `;
+
+    footer.querySelector("#cr-drift-keep")?.addEventListener("click", async () => {
+      this.driftDismissed = true;
+      this.errorMsg = "";
+      this.infoMsg = "";
+      this.activeStep = this.status?.current_step || "network_volume";
+      await this.loadStepOptionsWithSpinner(this.activeStep);
+      this.renderModal();
+    });
+
+    footer.querySelector("#cr-drift-reset")?.addEventListener("click", async () => {
+      this.driftDismissed = true;
+      await this.submitStep(
+        "/api/remote/setup/reset-deployment",
+        drift.flags || {},
+        "Clearing stale deployment config & local metadata cache…"
+      );
+    });
   }
 
   renderErrorBanner(container) {

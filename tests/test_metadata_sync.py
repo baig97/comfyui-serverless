@@ -7,7 +7,7 @@ import tarfile
 from io import BytesIO
 from pathlib import Path
 
-from comfyui_remote.config import RemoteConfig, ServerConfig, VolumeS3Config
+from comfyui_remote.config import RemoteConfig, RunPodConfig, ServerConfig, VolumeS3Config
 from comfyui_remote.metadata_sync import MetadataSyncService
 from comfyui_remote.storage import LocalVolumeStorage
 from tests.conftest import make_png_bytes, seed_sample_volume
@@ -153,3 +153,53 @@ async def test_object_info_patching_v1_v3_and_custom_overrides(tmp_path: Path) -
     assert patched["CustomWeightNode"]["input"]["required"]["custom_lora"][0] == [
         "detail_tweaker.safetensors"
     ]
+
+
+async def test_source_binding_and_clear_deployment_cache(tmp_path: Path) -> None:
+    vol_root = tmp_path / "vol"
+    meta_src = vol_root / "_meta"
+    meta_src.mkdir(parents=True)
+    (meta_src / "object_info.json").write_text(
+        json.dumps({"SaveImage": {"input": {"required": {}}, "output": [], "output_node": True}}),
+        encoding="utf-8",
+    )
+    (meta_src / "manifest.json").write_text(
+        json.dumps({"node_count": 1}), encoding="utf-8"
+    )
+
+    data_dir = tmp_path / "data"
+    user_wf = data_dir / "user" / "default" / "workflows" / "keep.json"
+    user_wf.parent.mkdir(parents=True)
+    user_wf.write_text('{"keep": true}', encoding="utf-8")
+
+    cfg = RemoteConfig(
+        runpod=RunPodConfig(endpoint_id="ep-111"),
+        volume=VolumeS3Config(volume_id="vol-111", local_volume_root=str(vol_root)),
+        server=ServerConfig(data_dir=data_dir),
+    )
+    storage = LocalVolumeStorage(vol_root)
+    svc = MetadataSyncService(cfg, storage)
+
+    await svc.sync_from_volume(force=True)
+    binding = svc.get_source_binding()
+    assert binding is not None
+    assert binding["volume_id"] == "vol-111"
+    assert binding["endpoint_id"] == "ep-111"
+    assert svc.has_remote_snapshot(expected_volume_id="vol-111") is True
+    assert svc.has_remote_snapshot(expected_volume_id="vol-999") is False
+
+    # Create a bundled extension file to confirm clear_deployment_cache removes it too
+    ext_file = svc.extensions_dir / "custom_pack" / "index.js"
+    ext_file.parent.mkdir(parents=True)
+    ext_file.write_text("console.log('hi');", encoding="utf-8")
+
+    assert svc.has_cached_deployment_meta() is True
+    svc.clear_deployment_cache()
+    assert svc.has_cached_deployment_meta() is False
+    assert svc.has_remote_snapshot() is False
+    assert svc.get_source_binding() is None
+    assert not (svc.meta_dir / "object_info.json").exists()
+    assert not (svc.meta_dir / "source_binding.json").exists()
+    assert not svc.extensions_dir.exists()
+    # User workflows must remain untouched
+    assert user_wf.read_text(encoding="utf-8") == '{"keep": true}'
