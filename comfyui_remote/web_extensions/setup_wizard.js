@@ -634,6 +634,9 @@ class RemoteSetupUI {
     this.editingOverviewPools = false;
     this.overviewSelectedPools = new Set();
     this.driftDismissed = false;
+    this.localExtensions = null;
+    this.selectedLocalExts = new Set();
+    this.localExtResults = null;
     this.introspectProgress = null;
     this.introspectError = null;
     this._introspectStartMs = 0;
@@ -669,8 +672,15 @@ class RemoteSetupUI {
     if (!this.pillEl || !this.status) return;
     const { ready, completed_count, total_steps } = this.status;
     if (ready) {
-      this.pillEl.innerHTML = `<span class="cr-dot cr-dot-ok"></span><span>RunPod Ready</span>`;
-      this.pillEl.title = "ComfyUI Remote is ready. Click for status & settings.";
+      const pending = Number(this.localExtensions?.pending_count || 0);
+      if (pending > 0) {
+        const lbl = pending === 1 ? "1 ext update" : `${pending} ext updates`;
+        this.pillEl.innerHTML = `<span class="cr-dot cr-dot-warn"></span><span>RunPod Ready · ${lbl}</span>`;
+        this.pillEl.title = "Local extension(s) available to install or update on RunPod.";
+      } else {
+        this.pillEl.innerHTML = `<span class="cr-dot cr-dot-ok"></span><span>RunPod Ready</span>`;
+        this.pillEl.title = "ComfyUI Remote is ready. Click for status & settings.";
+      }
     } else {
       const hasError = (this.status.steps || []).some((s) => s.status === "error");
       const dotCls = hasError ? "cr-dot-err" : "cr-dot-warn";
@@ -679,9 +689,35 @@ class RemoteSetupUI {
     }
   }
 
+  async refreshLocalExtensions() {
+    try {
+      const data = await apiJson("/api/remote/local-extensions");
+      this.localExtensions = data;
+      const exts = data.extensions || [];
+      if (this.selectedLocalExts.size === 0) {
+        exts
+          .filter((e) => e.status === "not_installed" || e.status === "updated")
+          .forEach((e) => this.selectedLocalExts.add(e.dir_name));
+      } else {
+        // Keep only names that still exist
+        const present = new Set(exts.map((e) => e.dir_name));
+        for (const n of Array.from(this.selectedLocalExts)) {
+          if (!present.has(n)) this.selectedLocalExts.delete(n);
+        }
+      }
+      this.updatePill();
+      return data;
+    } catch {
+      return null;
+    }
+  }
+
   async refreshStatus({ autoOpenIfIncomplete = false } = {}) {
     try {
       this.status = await apiJson("/api/remote/setup/status");
+      if (this.status.ready) {
+        await this.refreshLocalExtensions();
+      }
       this.updatePill();
       if (!this.status.ready || (!this.driftDismissed && this.status.drift?.detected)) {
         this.activeStep =
@@ -691,9 +727,15 @@ class RemoteSetupUI {
         if (autoOpenIfIncomplete && !this.modalOpen) {
           await this.openModal();
         }
-      } else if (this.modalOpen && this.activeStep !== "__overview__") {
-        // Setup just finished cleanly!
-        this.closeModal();
+      } else if (this.modalOpen && this.activeStep !== "__overview__" && this.activeStep !== "__local_exts__") {
+        // Setup just finished cleanly! Check for local dev extensions before closing.
+        const le = await this.refreshLocalExtensions();
+        if (le && Number(le.pending_count || 0) > 0) {
+          this.activeStep = "__local_exts__";
+          this.renderModal();
+        } else {
+          this.closeModal();
+        }
       }
     } catch (err) {
       if (this.pillEl) {
@@ -720,6 +762,7 @@ class RemoteSetupUI {
       this.activeStep = "__drift__";
     } else if (this.status?.ready) {
       this.activeStep = "__overview__";
+      await this.refreshLocalExtensions();
     } else {
       this.activeStep = this.status?.current_step || "runpod_api_key";
     }
@@ -815,15 +858,19 @@ class RemoteSetupUI {
     const title =
       this.activeStep === "__overview__"
         ? "ComfyUI Remote Status"
-        : this.activeStep === "__drift__"
-          ? "Deployment Mismatch Detected"
-          : "ComfyUI Remote Setup";
+        : this.activeStep === "__local_exts__"
+          ? "Local Extensions Available"
+          : this.activeStep === "__drift__"
+            ? "Deployment Mismatch Detected"
+            : "ComfyUI Remote Setup";
     const subtitle =
       this.activeStep === "__drift__"
         ? "Your local cache or deployment IDs don't match what is currently on RunPod."
-        : ready
-          ? "All RunPod Serverless checks passed — ready to execute workflows."
-          : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
+        : this.activeStep === "__local_exts__"
+          ? "Install or update your local custom node packs on the RunPod Network Volume."
+          : ready
+            ? "All RunPod Serverless checks passed — ready to execute workflows."
+            : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
 
     const chipsHtml = (this.status?.steps || [])
       .map((s) => {
@@ -881,6 +928,8 @@ class RemoteSetupUI {
 
     if (this.activeStep === "__drift__") {
       this.renderDriftDialog(body, footer);
+    } else if (this.activeStep === "__local_exts__") {
+      this.renderLocalExtensionsStep(body, footer);
     } else if (this.activeStep === "__overview__") {
       this.renderOverview(body, footer);
     } else if (this.activeStep === "runpod_api_key") {
@@ -960,6 +1009,141 @@ class RemoteSetupUI {
         drift.flags || {},
         "Clearing stale deployment config & local metadata cache…"
       );
+    });
+  }
+
+  renderLocalExtensionsStep(body, footer) {
+    const data = this.localExtensions || { dirs: [], extensions: [] };
+    const exts = data.extensions || [];
+    const esc = (s) =>
+      String(s ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+
+    const statusBadge = (st) => {
+      if (st === "up_to_date") return `<span class="cr-badge cr-badge-high">Up to date</span>`;
+      if (st === "updated") return `<span class="cr-badge cr-badge-medium">Updated locally</span>`;
+      if (st === "override") return `<span class="cr-badge cr-badge-low">Local override</span>`;
+      return `<span class="cr-badge cr-badge-none">Not installed</span>`;
+    };
+
+    const cardsHtml = exts.length
+      ? exts
+          .map((e) => {
+            const checked = this.selectedLocalExts.has(e.dir_name);
+            const parts = [];
+            if (e.version && e.version !== "dev") parts.push(`v${e.version}`);
+            if (e.short_hash) parts.push(`#${e.short_hash}`);
+            if (e.has_requirements) parts.push("requirements.txt");
+            if (e.has_install_py) parts.push("install.py");
+            if (e.has_web) parts.push("web/");
+            return `
+              <label class="cr-pool-card ${checked ? "selected" : ""}" data-ext="${esc(e.dir_name)}">
+                <input type="checkbox" value="${esc(e.dir_name)}" ${checked ? "checked" : ""} ${this.busy ? "disabled" : ""} />
+                <div class="cr-pool-main">
+                  <div class="cr-pool-top">
+                    <span>${esc(e.dir_name)}</span>
+                    ${statusBadge(e.status)}
+                  </div>
+                  <div class="cr-pool-gpus">${esc(parts.join(" · ") || `${e.file_count} files`)}</div>
+                </div>
+                <div class="cr-pool-price"><small>${Math.max(1, Math.round((e.zip_size || 0) / 1024))} KB</small></div>
+              </label>
+            `;
+          })
+          .join("")
+      : `<div class="cr-alert cr-alert-info">No local extensions found in <code>${esc((data.dirs || ["./local_extensions"]).join(", "))}</code>.</div>`;
+
+    const resultsHtml =
+      this.localExtResults && this.localExtResults.length
+        ? `<div class="cr-section-card">
+            <div class="cr-section-title"><span>Last install results</span></div>
+            <ul class="cr-drift-list">
+              ${this.localExtResults
+                .map(
+                  (r) =>
+                    `<li><strong>${esc(r.name)}</strong>: ${r.success ? "Installed & synced" : esc(r.message || "Failed")}</li>`
+                )
+                .join("")}
+            </ul>
+          </div>`
+        : "";
+
+    body.innerHTML = `
+      <div class="cr-alert cr-alert-info">
+        Selected extensions will be zipped deterministically, uploaded to your RunPod Network Volume via S3, and installed with ComfyUI's standard process (<code>requirements.txt</code>, <code>install.py</code>, hot-restart, and JS sync).
+      </div>
+      <div class="cr-pool-list" id="cr-local-ext-list">${cardsHtml}</div>
+      ${resultsHtml}
+    `;
+    this.renderErrorBanner(body);
+
+    body.querySelectorAll('#cr-local-ext-list input[type="checkbox"]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) this.selectedLocalExts.add(cb.value);
+        else this.selectedLocalExts.delete(cb.value);
+        cb.closest(".cr-pool-card")?.classList.toggle("selected", cb.checked);
+        const installBtn = footer.querySelector("#cr-local-ext-install");
+        if (installBtn && !this.busy) {
+          installBtn.textContent = `Install Selected (${this.selectedLocalExts.size})`;
+          installBtn.disabled = this.selectedLocalExts.size === 0;
+        }
+      });
+    });
+
+    footer.innerHTML = `
+      <div style="display:flex; gap:8px;">
+        <button type="button" class="cr-btn" id="cr-local-ext-refresh" ${this.busy ? "disabled" : ""}>Refresh</button>
+        <button type="button" class="cr-btn" id="cr-local-ext-skip" ${this.busy ? "disabled" : ""}>Skip for now</button>
+      </div>
+      <button type="button" class="cr-btn cr-btn-primary" id="cr-local-ext-install" ${this.busy || this.selectedLocalExts.size === 0 ? "disabled" : ""}>
+        ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Installing…` : `Install Selected (${this.selectedLocalExts.size})`}
+      </button>
+    `;
+
+    footer.querySelector("#cr-local-ext-refresh")?.addEventListener("click", async () => {
+      this.errorMsg = "";
+      this.infoMsg = "";
+      await this.refreshLocalExtensions();
+      this.renderModal();
+    });
+    footer.querySelector("#cr-local-ext-skip")?.addEventListener("click", () => {
+      this.closeModal();
+    });
+    footer.querySelector("#cr-local-ext-install")?.addEventListener("click", async () => {
+      const names = Array.from(this.selectedLocalExts);
+      if (!names.length) return;
+      this.busy = true;
+      this.busyMessage = `Uploading & installing ${names.length} local extension(s) on RunPod…`;
+      this.errorMsg = "";
+      this.infoMsg = "";
+      this.localExtResults = null;
+      this.renderModal();
+      try {
+        const res = await apiJson("/api/remote/local-extensions/install", {
+          method: "POST",
+          body: JSON.stringify({ names }),
+        });
+        this.localExtResults = res.results || [];
+        this.localExtensions = res.status || this.localExtensions;
+        this.selectedLocalExts.clear();
+        (this.localExtensions?.extensions || [])
+          .filter((e) => e.status === "not_installed" || e.status === "updated")
+          .forEach((e) => this.selectedLocalExts.add(e.dir_name));
+        this.updatePill();
+        if (res.ok) {
+          this.infoMsg = "Local extension(s) installed and synced to your browser.";
+        } else {
+          this.errorMsg = "One or more extensions failed to install. Check the details below.";
+        }
+      } catch (err) {
+        this.errorMsg = err.message;
+      } finally {
+        this.busy = false;
+        this.busyMessage = "";
+        this.renderModal();
+      }
     });
   }
 
@@ -1129,6 +1313,22 @@ class RemoteSetupUI {
       `
       : "";
 
+    const localExts = this.localExtensions?.extensions || [];
+    const localPending = Number(this.localExtensions?.pending_count || 0);
+    const localExtCardHtml = localExts.length
+      ? `
+      <div class="cr-section-card">
+        <div class="cr-section-title">
+          <span>Local Extensions (${localExts.length} found${localPending > 0 ? ` · ${localPending} pending` : ""})</span>
+          <button type="button" class="cr-btn ${localPending > 0 ? "cr-btn-primary" : ""}" id="cr-open-local-exts" style="padding:5px 12px; font-size:12px;">
+            ${localPending > 0 ? "Review & Sync" : "Manage"}
+          </button>
+        </div>
+        <div class="cr-hint">Deterministic zip hashes compared against your RunPod Network Volume.</div>
+      </div>
+      `
+      : "";
+
     body.innerHTML = `
       <div class="cr-alert cr-alert-ok">ComfyUI Remote is connected and ready to run workflows on RunPod Serverless.</div>
       <div class="cr-kv">
@@ -1143,10 +1343,20 @@ class RemoteSetupUI {
         </div>
         <div class="cr-kv-k">Config File</div><div class="cr-kv-v">${cfg.env_file || ".env"}</div>
       </div>
+      ${localExtCardHtml}
       ${poolsEditorHtml}
       ${timersCardHtml}
     `;
     this.renderErrorBanner(body);
+
+    body.querySelector("#cr-open-local-exts")?.addEventListener("click", async () => {
+      this.errorMsg = "";
+      this.infoMsg = "";
+      this.localExtResults = null;
+      await this.refreshLocalExtensions();
+      this.activeStep = "__local_exts__";
+      this.renderModal();
+    });
 
     body.querySelector("#cr-edit-pools")?.addEventListener("click", async () => {
       this.errorMsg = "";
@@ -1888,7 +2098,15 @@ class RemoteSetupUI {
       this.status = updated;
       this.updatePill();
       if (this.status.ready) {
-        this.closeModal();
+        const le = await this.refreshLocalExtensions();
+        if (this.activeStep === "metadata_sync" && le && Number(le.pending_count || 0) > 0) {
+          this.activeStep = "__local_exts__";
+          this.busy = false;
+          this.busyMessage = "";
+          this.renderModal();
+        } else {
+          this.closeModal();
+        }
       } else {
         const nextStep = this.status.current_step || this.activeStep;
         this.activeStep = nextStep;

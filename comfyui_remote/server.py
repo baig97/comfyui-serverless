@@ -31,6 +31,7 @@ from comfyui_remote import __version__
 from comfyui_remote.config import DEFAULT_MODEL_FOLDERS, RemoteConfig
 from comfyui_remote.executor import RemoteExecutor
 from comfyui_remote.jobs import JobStatus, get_all_jobs, get_job_by_id, validate_job_id
+from comfyui_remote.local_extensions import LocalExtensionsService
 from comfyui_remote.media import MediaManager
 from comfyui_remote.metadata_sync import MetadataSyncService
 from comfyui_remote.model_downloader import RemoteModelDownloader
@@ -319,6 +320,13 @@ class ComfyRemoteServer:
             get_control=lambda: self.control,
             get_metadata=lambda: self.metadata,
             on_reconfigure=self.reconfigure,
+            on_soft_reboot=self._handle_soft_reboot,
+        )
+        self.local_extensions = LocalExtensionsService(
+            get_config=lambda: self.config,
+            get_storage=lambda: self.storage,
+            get_metadata=lambda: self.metadata,
+            get_node_manager=lambda: self.node_manager,
             on_soft_reboot=self._handle_soft_reboot,
         )
         self.log_handler = RingBufferLogHandler(maxlen=500)
@@ -909,6 +917,7 @@ class ComfyRemoteServer:
         # Setup wizard & remote model download routes
         self.model_downloader.add_routes(routes)
         self.setup_manager.add_routes(routes)
+        self.local_extensions.add_routes(routes)
 
         # --- ComfyUI Remote management endpoints ---
 

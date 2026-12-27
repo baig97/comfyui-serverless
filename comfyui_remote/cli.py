@@ -70,6 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_n_inst = nodes_sub.add_parser("install", help="Install a custom node pack (Registry ID or git URL) on RunPod")
     p_n_inst.add_argument("target", help="Comfy Registry pack ID or git repository URL")
     p_n_inst.add_argument("--version", default="latest", help="Registry pack version (default: latest)")
+    p_n_push = nodes_sub.add_parser(
+        "push",
+        help="Package a local dev extension as a deterministic zip, upload to RunPod S3, and install it",
+    )
+    p_n_push.add_argument(
+        "target",
+        nargs="?",
+        help="Local extension folder path (omit to check/push all missing or updated packs in local_extensions)",
+    )
     p_n_un = nodes_sub.add_parser("uninstall", help="Uninstall a runtime custom node pack")
     p_n_un.add_argument("pack_id", help="Pack ID or directory name")
     p_n_en = nodes_sub.add_parser("enable", help="Enable a disabled runtime custom node pack")
@@ -204,6 +213,25 @@ async def _cmd_nodes(cfg: RemoteConfig, args: argparse.Namespace) -> int:
             else:
                 print(text, end="")
             return 0
+
+        if subcmd == "push":
+            from pathlib import Path
+            from comfyui_remote.local_extensions import LocalExtensionsService
+
+            local_svc = LocalExtensionsService(
+                get_config=lambda: cfg,
+                get_storage=lambda: storage,
+                get_metadata=lambda: meta,
+                get_node_manager=lambda: mgr,
+            )
+            await meta.sync_from_volume(force=True)
+            if args.target:
+                res = await local_svc.install_pack_path(Path(args.target), client_id="cli")
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("success") else 1
+            res = await local_svc.install_selected(names=None, client_id="cli")
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
 
         if subcmd == "install":
             target = str(args.target).strip()

@@ -213,6 +213,8 @@ def scan_installed_custom_nodes(
                 "dir_name": clean_name,
                 "repository": repo_url or None,
                 "source": "volume" if "runtime" in base_dir.parts else "baked",
+                "origin": pack_meta.get("origin"),
+                "content_hash": pack_meta.get("content_hash"),
             }
     return installed
 
@@ -676,14 +678,20 @@ class ComfyWorkerBridge:
                 if action == "install":
                     pack_id = str(params.get("id") or params.get("cnr_id") or params.get("node_name") or "").strip()
                     repo_url = str(params.get("repository") or params.get("url") or "").strip()
+                    archive_volume_key = str(params.get("archive_volume_key") or "").strip()
+                    content_hash = str(params.get("content_hash") or "").strip() or None
+                    origin = str(params.get("origin") or "").strip() or None
+                    explicit_dir_name = str(params.get("dir_name") or "").strip()
                     selected_version = str(params.get("selected_version") or params.get("version") or "latest").strip()
 
-                    if not pack_id and not repo_url:
-                        raise ValueError("install requires either 'id'/'cnr_id' or 'repository'/'url'")
+                    if not pack_id and not repo_url and not archive_volume_key:
+                        raise ValueError(
+                            "install requires 'id'/'cnr_id', 'repository'/'url', or 'archive_volume_key'"
+                        )
 
                     download_url = ""
                     resolved_ver = selected_version
-                    if pack_id and not repo_url and selected_version != "nightly":
+                    if pack_id and not repo_url and not archive_volume_key and selected_version != "nightly":
                         yield {"kind": "log", "line": f"Resolving '{pack_id}' ({selected_version}) from Comfy Registry..."}
                         async with aiohttp.ClientSession() as session:
                             reg = await self._resolve_registry_pack(session, pack_id, selected_version)
@@ -695,13 +703,45 @@ class ComfyWorkerBridge:
                             download_url = str(lv.get("downloadUrl") or "")
                             resolved_ver = str(lv.get("version") or resolved_ver)
 
-                    dir_name = sanitize_pack_dirname(pack_id or repo_url)
+                    dir_name = sanitize_pack_dirname(explicit_dir_name or pack_id or repo_url or archive_volume_key)
                     target_dir = self.runtime_custom_nodes_dir / dir_name
                     disabled_dir = self.runtime_custom_nodes_dir / f"{dir_name}.disabled"
                     if disabled_dir.exists():
                         shutil.rmtree(disabled_dir)
 
-                    if download_url:
+                    if archive_volume_key:
+                        rel_key = archive_volume_key.replace("\\", "/").lstrip("/")
+                        runtime_root = self.runtime_dir.resolve()
+                        archive_path = (self.volume_root / rel_key).resolve()
+                        if runtime_root not in archive_path.parents:
+                            raise ValueError(
+                                f"archive_volume_key escapes runtime directory: {archive_volume_key!r}"
+                            )
+                        if not archive_path.is_file():
+                            raise FileNotFoundError(
+                                f"Uploaded extension archive not found on volume: {rel_key}"
+                            )
+                        yield {"kind": "log", "line": f"Extracting uploaded local extension '{dir_name}'..."}
+                        try:
+                            archive_bytes = archive_path.read_bytes()
+                            tmp_extract = Path(
+                                tempfile.mkdtemp(prefix=f".ext_{dir_name}_", dir=str(self.runtime_custom_nodes_dir))
+                            )
+                            try:
+                                self._safe_extract_zip(archive_bytes, tmp_extract)
+                                if target_dir.exists():
+                                    shutil.rmtree(target_dir)
+                                os.replace(tmp_extract, target_dir)
+                            except Exception:
+                                shutil.rmtree(tmp_extract, ignore_errors=True)
+                                raise
+                            yield {"kind": "log", "line": f"Extracted '{dir_name}' into {target_dir}"}
+                        finally:
+                            try:
+                                archive_path.unlink()
+                            except OSError:
+                                pass
+                    elif download_url:
                         yield {"kind": "log", "line": f"Downloading {pack_id}@{resolved_ver}..."}
                         async with aiohttp.ClientSession() as session:
                             async with session.get(
@@ -779,14 +819,18 @@ class ComfyWorkerBridge:
                                 "line": f"[WARNING] install.py exited with code {exit_code}; continuing.",
                             }
 
-                    # Record pack metadata sidecar so `installed_nodes.json` preserves exact cnr_id/ver
-                    pack_meta = {
+                    # Record pack metadata sidecar so `installed_nodes.json` preserves exact cnr_id/ver/hash
+                    pack_meta: dict[str, Any] = {
                         "id": pack_id or dir_name,
                         "cnr_id": pack_id or dir_name,
                         "ver": resolved_ver or "nightly",
                         "repository": repo_url,
                         "installed_at": int(time.time()),
                     }
+                    if content_hash:
+                        pack_meta["content_hash"] = content_hash
+                    if origin:
+                        pack_meta["origin"] = origin
                     self._atomic_write_json(target_dir / ".comfyui_remote_pack.json", pack_meta)
                     changed = True
                     yield {"kind": "log", "line": f"Installed '{pack_meta['cnr_id']}' successfully."}

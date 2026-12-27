@@ -179,11 +179,25 @@ class ServerConfig(BaseModel):
     node_class_overrides: dict[str, str] = Field(default_factory=dict)
     # Optional extra mapping: {"CustomNodeClass.param_name": "loras"}
     model_input_overrides: dict[str, str] = Field(default_factory=dict)
+    # Local development custom-node folders offered for upload & install on RunPod
+    local_extensions_dirs: list[Path] = Field(
+        default_factory=lambda: [Path("./local_extensions")]
+    )
 
     @field_validator("data_dir", "env_file_path", mode="before")
     @classmethod
     def coerce_path(cls, v: Any) -> Path:
         return Path(v).expanduser().resolve()
+
+    @field_validator("local_extensions_dirs", mode="before")
+    @classmethod
+    def coerce_path_list(cls, v: Any) -> list[Path]:
+        if v is None or v == "":
+            return [Path("./local_extensions").expanduser().resolve()]
+        if isinstance(v, (str, Path)):
+            parts = [p.strip() for p in str(v).split(os.pathsep) if p.strip()]
+            return [Path(p).expanduser().resolve() for p in parts] if parts else [Path("./local_extensions").expanduser().resolve()]
+        return [Path(p).expanduser().resolve() for p in v if str(p).strip()]
 
     @property
     def max_upload_bytes(self) -> int:
@@ -396,6 +410,10 @@ def load_config(
         ).rstrip("/"),
         "node_class_overrides": dict(srv_yaml.get("node_class_overrides", {}) or {}),
         "model_input_overrides": dict(srv_yaml.get("model_input_overrides", {}) or {}),
+        "local_extensions_dirs": (
+            _env_str("COMFY_REMOTE_LOCAL_EXTENSIONS_DIR", "")
+            or srv_yaml.get("local_extensions_dirs", ["./local_extensions"])
+        ),
     }
 
     merged = {"runpod": runpod_cfg, "volume": volume_cfg, "server": server_cfg}
