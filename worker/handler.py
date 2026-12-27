@@ -592,8 +592,6 @@ class ComfyWorkerBridge:
                     str(self.runtime_site_packages_dir),
                     "--cache-dir",
                     str(uv_cache),
-                    "--upgrade-strategy",
-                    "only-if-needed",
                     "-r",
                     str(tmp_req_path),
                 ]
@@ -709,6 +707,22 @@ class ComfyWorkerBridge:
                     if disabled_dir.exists():
                         shutil.rmtree(disabled_dir)
 
+                    # Best-effort sweep of abandoned staged uploads older than 1 hour
+                    uploads_dir = self.runtime_dir / "_uploads"
+                    if uploads_dir.is_dir():
+                        cutoff = time.time() - 3600.0
+                        for stale in list(uploads_dir.iterdir()):
+                            try:
+                                if (
+                                    stale.is_file()
+                                    and stale.stat().st_mtime < cutoff
+                                    and (not archive_volume_key or stale.name != Path(archive_volume_key).name)
+                                ):
+                                    stale.unlink()
+                            except OSError:
+                                pass
+
+                    had_existing_dir = target_dir.exists()
                     if archive_volume_key:
                         rel_key = archive_volume_key.replace("\\", "/").lstrip("/")
                         runtime_root = self.runtime_dir.resolve()
@@ -784,6 +798,10 @@ class ComfyWorkerBridge:
                             else:
                                 exit_code = int(val)
                         if exit_code != 0:
+                            # Remove a brand-new half-installed pack so ComfyUI won't try
+                            # to import it with missing dependencies on the next boot.
+                            if not had_existing_dir and not (target_dir / ".comfyui_remote_pack.json").is_file():
+                                shutil.rmtree(target_dir, ignore_errors=True)
                             raise RuntimeError(f"Dependency installation failed (exit code {exit_code})")
 
                     # Run install.py if present and allowed

@@ -46,6 +46,7 @@ class ManagerTask:
     success: bool = False
     result_message: str = ""
     installed_packs: dict[str, Any] = field(default_factory=dict)
+    logs: list[str] = field(default_factory=list, repr=False)
 
     def to_queue_dict(self) -> dict[str, Any]:
         return {
@@ -292,6 +293,9 @@ class LocalNodeManager:
             if kind == "log":
                 line = str(chunk.get("line", ""))
                 if line:
+                    task.logs.append(line)
+                    if len(task.logs) > 60:
+                        del task.logs[:-60]
                     await self._emit_log(line, task.client_id)
             elif kind == "manage_complete":
                 complete_chunk = chunk

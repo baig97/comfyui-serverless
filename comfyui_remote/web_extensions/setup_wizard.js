@@ -635,6 +635,8 @@ class RemoteSetupUI {
     this.overviewSelectedPools = new Set();
     this.driftDismissed = false;
     this.imageUpdateDismissed = false;
+    this.localExtPromptShown = false;
+    this.localExtOpenedFromOverview = false;
     this.localExtensions = null;
     this.selectedLocalExts = new Set();
     this.localExtResults = null;
@@ -741,9 +743,11 @@ class RemoteSetupUI {
         this.activeStep !== "__local_exts__" &&
         this.activeStep !== "__image_update__"
       ) {
-        // Setup just finished cleanly! Check for local dev extensions before closing.
+        // Bootstrap finished cleanly! Offer optional local extensions once as a separate dialog.
         const le = await this.refreshLocalExtensions();
-        if (le && Number(le.pending_count || 0) > 0) {
+        if (!this.localExtPromptShown && le && Number(le.pending_count || 0) > 0) {
+          this.localExtPromptShown = true;
+          this.localExtOpenedFromOverview = false;
           this.activeStep = "__local_exts__";
           this.renderModal();
         } else {
@@ -870,13 +874,14 @@ class RemoteSetupUI {
     }
 
     const ready = Boolean(this.status?.ready);
+    const isStandaloneExt = this.activeStep === "__local_exts__";
     const title =
       this.activeStep === "__overview__"
         ? "ComfyUI Remote Status"
         : this.activeStep === "__image_update__"
           ? "Worker Image Update"
-          : this.activeStep === "__local_exts__"
-            ? "Local Extensions Available"
+          : isStandaloneExt
+            ? "Optional: Local Extensions"
             : this.activeStep === "__drift__"
               ? "Deployment Mismatch Detected"
               : "ComfyUI Remote Setup";
@@ -885,8 +890,8 @@ class RemoteSetupUI {
         ? "Your local cache or deployment IDs don't match what is currently on RunPod."
         : this.activeStep === "__image_update__"
           ? "A newer GHCR worker image is available (or your endpoint is not yet pinned to a digest)."
-          : this.activeStep === "__local_exts__"
-            ? "Install or update your local custom node packs on the RunPod Network Volume."
+          : isStandaloneExt
+            ? "Initial setup is complete. Install local packs onto your RunPod volume now, or skip for later."
             : ready
               ? "All RunPod Serverless checks passed — ready to execute workflows."
               : `Step ${Math.min((this.status?.completed_count || 0) + 1, this.status?.total_steps || 5)} of ${this.status?.total_steps || 5} — configure your RunPod backend.`;
@@ -900,6 +905,7 @@ class RemoteSetupUI {
         return `<button type="button" class="${cls}" data-step="${s.id}" ${disabled ? "disabled" : ""}><span>${icon}</span><span>${s.title}</span></button>`;
       })
       .join("");
+    const stepperHtml = isStandaloneExt ? "" : `<div class="cr-stepper">${chipsHtml}</div>`;
 
     this.backdropEl.innerHTML = `
       <div id="comfyui-remote-modal" role="dialog" aria-modal="true">
@@ -910,7 +916,7 @@ class RemoteSetupUI {
           </div>
           <button type="button" class="cr-close" id="cr-close-btn" title="Close">&times;</button>
         </div>
-        <div class="cr-stepper">${chipsHtml}</div>
+        ${stepperHtml}
         <div class="cr-body" id="cr-body"></div>
         <div class="cr-footer" id="cr-footer"></div>
       </div>
@@ -1054,14 +1060,16 @@ class RemoteSetupUI {
         <div class="cr-kv-k">Current</div><div class="cr-kv-v">${esc(imgUpd.deployed_short || `mutable :${imgUpd.tag || "latest"} (unpinned)`)}</div>
         <div class="cr-kv-k">Latest on GHCR</div><div class="cr-kv-v"><strong>${esc(imgUpd.latest_short || "—")}</strong></div>
       </div>
-      <div class="cr-hint">A rolling update keeps your exact endpoint ID, attached Network Volume, GPU pools, and timers intact. RunPod replaces workers smoothly with the new immutable digest.</div>
+      <div class="cr-hint">A rolling update keeps your exact endpoint ID, attached Network Volume, GPU pools, timers, models, and runtime custom nodes intact — no disk cleanup needed. Re-run Introspection afterward only if the new image updated ComfyUI or baked-in nodes.</div>
     `;
     this.renderErrorBanner(body);
 
     const proceedAfter = async () => {
       this.imageUpdateDismissed = true;
       const le = await this.refreshLocalExtensions();
-      if (le && Number(le.pending_count || 0) > 0) {
+      if (!this.localExtPromptShown && le && Number(le.pending_count || 0) > 0) {
+        this.localExtPromptShown = true;
+        this.localExtOpenedFromOverview = false;
         this.activeStep = "__local_exts__";
         this.renderModal();
       } else {
@@ -1155,18 +1163,27 @@ class RemoteSetupUI {
             <div class="cr-section-title"><span>Last install results</span></div>
             <ul class="cr-drift-list">
               ${this.localExtResults
-                .map(
-                  (r) =>
-                    `<li><strong>${esc(r.name)}</strong>: ${r.success ? "Installed & synced" : esc(r.message || "Failed")}</li>`
-                )
+                .map((r) => {
+                  const logsTail = Array.isArray(r.logs) && r.logs.length ? r.logs.slice(-12).join("\n") : "";
+                  const logBlock =
+                    !r.success && logsTail
+                      ? `<details class="cr-details" open style="margin-top:4px;"><summary>Worker install log</summary><pre style="margin:6px 0 0; padding:8px; background:#0b0d12; border:1px solid rgba(255,255,255,0.1); border-radius:6px; font-size:11px; overflow-x:auto; white-space:pre-wrap; max-height:180px;">${esc(logsTail)}</pre></details>`
+                      : "";
+                  return `<li><strong>${esc(r.name)}</strong>: ${r.success ? "Installed & synced" : esc(r.message || "Failed")}${logBlock}</li>`;
+                })
                 .join("")}
             </ul>
           </div>`
         : "";
 
+    const postSetupOkHtml = this.localExtOpenedFromOverview
+      ? ""
+      : `<div class="cr-alert cr-alert-ok">RunPod setup is complete. Installing local extensions is completely optional.</div>`;
+
     body.innerHTML = `
-      <div class="cr-alert cr-alert-info">
-        Selected extensions will be zipped deterministically, uploaded to your RunPod Network Volume via S3, and installed with ComfyUI's standard process (<code>requirements.txt</code>, <code>install.py</code>, hot-restart, and JS sync).
+      ${postSetupOkHtml}
+      <div class="cr-hint">
+        Selected extensions are zipped deterministically, uploaded to your RunPod Network Volume via S3, and installed with ComfyUI's standard process (<code>requirements.txt</code>, <code>install.py</code>, hot-restart, and JS sync).
       </div>
       <div class="cr-pool-list" id="cr-local-ext-list">${cardsHtml}</div>
       ${resultsHtml}
@@ -1186,10 +1203,11 @@ class RemoteSetupUI {
       });
     });
 
+    const dismissLabel = this.localExtOpenedFromOverview ? "Back to Status" : "Skip for now";
     footer.innerHTML = `
       <div style="display:flex; gap:8px;">
         <button type="button" class="cr-btn" id="cr-local-ext-refresh" ${this.busy ? "disabled" : ""}>Refresh</button>
-        <button type="button" class="cr-btn" id="cr-local-ext-skip" ${this.busy ? "disabled" : ""}>Skip for now</button>
+        <button type="button" class="cr-btn" id="cr-local-ext-skip" ${this.busy ? "disabled" : ""}>${dismissLabel}</button>
       </div>
       <button type="button" class="cr-btn cr-btn-primary" id="cr-local-ext-install" ${this.busy || this.selectedLocalExts.size === 0 ? "disabled" : ""}>
         ${this.busy ? `<span class="cr-spinner cr-spinner-sm"></span>Installing…` : `Install Selected (${this.selectedLocalExts.size})`}
@@ -1203,7 +1221,15 @@ class RemoteSetupUI {
       this.renderModal();
     });
     footer.querySelector("#cr-local-ext-skip")?.addEventListener("click", () => {
-      this.closeModal();
+      if (this.localExtOpenedFromOverview) {
+        this.localExtOpenedFromOverview = false;
+        this.errorMsg = "";
+        this.infoMsg = "";
+        this.activeStep = "__overview__";
+        this.renderModal();
+      } else {
+        this.closeModal();
+      }
     });
     footer.querySelector("#cr-local-ext-install")?.addEventListener("click", async () => {
       const names = Array.from(this.selectedLocalExts);
@@ -1491,6 +1517,7 @@ class RemoteSetupUI {
       this.errorMsg = "";
       this.infoMsg = "";
       this.localExtResults = null;
+      this.localExtOpenedFromOverview = true;
       await this.refreshLocalExtensions();
       this.activeStep = "__local_exts__";
       this.renderModal();
@@ -2237,7 +2264,14 @@ class RemoteSetupUI {
       this.updatePill();
       if (this.status.ready) {
         const le = await this.refreshLocalExtensions();
-        if (this.activeStep === "metadata_sync" && le && Number(le.pending_count || 0) > 0) {
+        if (
+          this.activeStep === "metadata_sync" &&
+          !this.localExtPromptShown &&
+          le &&
+          Number(le.pending_count || 0) > 0
+        ) {
+          this.localExtPromptShown = true;
+          this.localExtOpenedFromOverview = false;
           this.activeStep = "__local_exts__";
           this.busy = false;
           this.busyMessage = "";

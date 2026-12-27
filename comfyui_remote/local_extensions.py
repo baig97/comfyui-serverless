@@ -367,6 +367,7 @@ class LocalExtensionsService:
             "archive_volume_key": archive_volume_key,
             "success": task.success,
             "message": task.result_message,
+            "logs": task.logs[-25:],
         }
 
     async def install_selected(

@@ -269,3 +269,66 @@ async def test_e2e_local_extensions_routes_install_and_update_detection(
     assert st2["extensions"][0]["status"] == "updated"
 
     await client.close()
+
+
+async def test_worker_uv_command_omits_upgrade_strategy_and_rolls_back_failed_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol_root = tmp_path / "vol"
+    uploads = vol_root / "runtime" / "_uploads"
+    uploads.mkdir(parents=True)
+
+    # Create a stale abandoned upload (>1h old) that should be swept automatically
+    stale_zip = uploads / "abandoned-old.zip"
+    stale_zip.write_bytes(b"old")
+    old_ts = time.time() - 7200
+    os.utime(stale_zip, (old_ts, old_ts))
+
+    # Build a valid extension zip WITH requirements.txt
+    pack = _make_sample_pack(tmp_path / "exts", "req-pack")
+    (pack / "requirements.txt").write_text("scipy\n", encoding="utf-8")
+    zip_bytes, content_hash, _ = build_deterministic_zip(pack)
+    archive_key = f"runtime/_uploads/req-pack-{content_hash[:12]}.zip"
+    (vol_root / archive_key).write_bytes(zip_bytes)
+
+    bridge = ComfyWorkerBridge(
+        volume_root=vol_root,
+        baked_custom_nodes_dir=tmp_path / "baked",
+    )
+
+    seen_cmds: list[list[str]] = []
+
+    async def _fake_stream(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None, timeout: float = 180.0):
+        seen_cmds.append(list(cmd))
+        yield ("log", "error: simulated install failure")
+        yield ("exit", 2)
+
+    monkeypatch.setattr("worker.handler.shutil.which", lambda name: "/usr/local/bin/uv" if name == "uv" else None)
+    monkeypatch.setattr(bridge, "_stream_subprocess", _fake_stream)
+
+    events = [
+        e
+        async for e in bridge.manage_nodes(
+            {
+                "action": "install",
+                "params": {
+                    "id": "req-pack",
+                    "dir_name": "req-pack",
+                    "archive_volume_key": archive_key,
+                    "content_hash": content_hash,
+                    "origin": "local_dev",
+                },
+                "skip_restart": True,
+                "skip_introspect": True,
+            }
+        )
+    ]
+    assert events[-1]["success"] is False
+    assert seen_cmds, "Expected uv pip install command to be invoked"
+    assert seen_cmds[0][0] == "/usr/local/bin/uv"
+    assert "--upgrade-strategy" not in seen_cmds[0]
+    # Fresh half-installed pack must be rolled back on dependency failure
+    assert not (vol_root / "runtime" / "custom_nodes" / "req-pack").exists()
+    # Stale upload must have been swept automatically
+    assert not stale_zip.exists()
+    assert not (vol_root / archive_key).exists()
