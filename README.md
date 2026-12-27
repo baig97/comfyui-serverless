@@ -4,7 +4,10 @@ Run the official **ComfyUI Web Interface locally** on your machine while executi
 
 - **$0/hr idle GPU cost**: Edit graphs, browse models, upload inputs, manage saved workflows, and inspect generation history locally without waking a GPU worker.
 - **No ComfyUI fork to maintain**: Serves the official `comfyui-frontend-package` locally and bridges ComfyUI's exact HTTP + WebSocket protocol to RunPod Serverless (`/run`, `/stream`, `/cancel`) and RunPod's S3-compatible Network Volume API.
-- **Guided 5-Step Setup Wizard**: Start `comfyui-remote serve`, open `http://127.0.0.1:8188`, and follow the built-in wizard with sensible defaults (public worker image, `EU-RO-1`, multi-GPU failover pools, live RunPod Catalog API v2 options). Once set up, no dialogs appear—just a green **RunPod Ready** corner pill where you can edit GPU pools, Idle GPU Timer, and Request Timeout live.
+- **Guided 5-Step Setup Wizard**: Start `comfyui-remote serve`, open `http://127.0.0.1:8188`, and follow the built-in wizard with sensible defaults (public worker image, `EU-RO-1`, multi-GPU failover pools, live RunPod Catalog API v2 options). Step 5 waits up to 10 minutes for first-ever cold pulls (decoupled from active execution timeout) with guided recovery actions. Once set up, no dialogs appear—just a green **RunPod Ready** corner pill where you can edit GPU pools, Idle GPU Timer, and Request Timeout live.
+- **Deployment Drift Detection & Selective Reset**: Automatically detects deleted volumes/endpoints, volume-endpoint mismatches, and stale `_meta/` caches (`source_binding.json`). Offers an in-wizard **Clear Stale Config & Start Fresh** dialog that clears only mismatched IDs/cache while preserving your API key, S3 keys, pre-fill hints, saved workflows, and run history (and skips noisy startup S3 errors when a volume is missing).
+- **GHCR Image Update Detection & Rolling Updates**: Pins newly created endpoints to immutable `ghcr.io/.../repo@sha256:...` digests and checks live GHCR `:latest` manifests during setup and from the status modal. When a newer worker image is published, triggers an in-place RunPod **rolling update** without changing your endpoint ID, volume mount, GPU pools, or timers.
+- **Local Dev Extensions Sync (`./local_extensions/`)**: Drop in-development custom node packs locally; ComfyUI Remote fingerprints each pack with a deterministic `.zip` + SHA-256 hash, flags missing/updated packs after setup or on the status pill, uploads the zip via S3 (`runtime/_uploads/`), and runs the standard RunPod `manage_nodes` install (`requirements.txt`, `install.py`, hot-restart, and JS sync).
 - **Direct-to-Volume Missing Models Downloads**: Clicking **Download** or **Download All** inside ComfyUI's native Missing Models panel pulls weights straight from Hugging Face / CivitAI onto `/runpod-volume/models/` at data centre speed (with HTTP `Range` resume and a live progress HUD) instead of saving gigabytes to your local `~/Downloads`.
 - **Live progress & latent previews**: The serverless worker streams ComfyUI's WebSocket events (`executing`, `progress_state`, `executed`, and binary preview frames) back through RunPod `/stream` to your local browser.
 - **Native Custom Node Management**: Implements ComfyUI-Manager v4 routes + live WebSocket install logs so ComfyUI's built-in **"Install Missing Custom Nodes"** dialog installs packs directly onto `/runpod-volume/runtime/`, hot-restarts remote ComfyUI, and syncs updated node schemas + custom JS extensions right into your browser.
@@ -38,9 +41,9 @@ Open **http://127.0.0.1:8188** in your browser. The built-in Setup Wizard will w
    - **Worker Docker Image:** `ghcr.io/baig97/comfyui-remote-worker:latest` (public prebuilt image)
    - **GPU Pools:** Multi-pool 24–32 GB failover set (`ADA_24`, `AMPERE_24`, `ADA_32_PRO` filtered to your volume's datacenter) so capacity dips automatically spill over
    - **Min Workers:** `0` ($0 idle cost), **Idle GPU Timer:** `120s`, **Request Timeout:** `1200s`
-5. **Initial Node Sync** — Click **Run Initial Introspection (GPU)** once to snapshot the worker's node catalog onto `/runpod-volume/_meta/`. *(Every future startup syncs via S3 in ~1–2 seconds at $0 GPU.)*
+5. **Initial Node Sync** — Click **Run Initial Introspection (GPU)** once to snapshot the worker's node catalog onto `/runpod-volume/_meta/` (waits up to 10 minutes for a first-ever uncached image pull; later starts take ~10–30s with FlashBoot, and every future local startup syncs via S3 in ~1–2 seconds at $0 GPU).
 
-Once complete, you'll see a green **RunPod Ready** pill in the bottom-right corner. Click it anytime to edit your active GPU pools or adjust the **Idle GPU Timer** and **Request Timeout** live.
+Once complete, you'll see a green **RunPod Ready** pill in the bottom-right corner. Click it anytime to edit your active GPU pools, adjust the **Idle GPU Timer** and **Request Timeout** live, check/roll **Worker Image** updates from GHCR, or sync **Local Extensions**.
 
 ### 3. Import a workflow & run
 
@@ -141,9 +144,10 @@ When all 5 checks pass, no setup dialog appears—only the green **RunPod Ready*
 | `comfyui-remote sync` | Pull `_meta/` bundle & refresh live model listings via S3 | No |
 | `comfyui-remote models [folder]` | List models on your Network Volume (e.g. `checkpoints`, `loras`) | No |
 | `comfyui-remote doctor` | Validate local config, S3 volume access, and RunPod endpoint health | No |
-| `comfyui-remote introspect [--timeout 360]` | Run a worker introspection job to rebuild `_meta/` after custom node updates | Yes (once) |
+| `comfyui-remote introspect [--timeout 600]` | Run a worker introspection job to rebuild `_meta/` after custom node updates | Yes (once) |
 | `comfyui-remote nodes list` | List installed custom node packs on the Network Volume | No |
 | `comfyui-remote nodes install <pack-or-git-url>` | Install a Registry pack or git repo onto `/runpod-volume/runtime/` | Yes |
+| `comfyui-remote nodes push [path]` | Zip & upload a local dev extension via S3 and install it on RunPod (omit path to push all pending in `./local_extensions`) | Yes |
 | `comfyui-remote nodes uninstall/enable/disable <id>` | Remove or toggle a runtime custom node pack | Yes |
 | `comfyui-remote nodes update [id \| --all]` | Update one or all runtime custom node packs | Yes |
 | `comfyui-remote nodes export -o worker/custom_nodes.txt` | Export installed packs so you can periodically bake them into Docker | No |
@@ -159,13 +163,27 @@ ComfyUI Remote ships with **ComfyUI-Manager v4** enabled by default:
    - Installs the pack into `/runpod-volume/runtime/custom_nodes/` and its dependencies via `uv` into `/runpod-volume/runtime/site-packages/` (while protecting baked PyTorch/CUDA packages via `/worker/base-constraints.txt`).
    - Streams live install logs directly into ComfyUI's Manager drawer.
    - Bumps `/runpod-volume/_meta/nodes_revision.json` (so any other warm serverless workers automatically hot-restart ComfyUI before their next job), hot-restarts ComfyUI, refreshes `/object_info` + custom JS extensions, and syncs them back to your local UI.
-2. **Opt-in Silent Auto-Install on Queue:** Set `COMFY_REMOTE_AUTO_INSTALL_MISSING_NODES=true` in `.env` (or `server.auto_install_missing_nodes: true` in YAML) if you want missing custom nodes to be resolved via Comfy Registry and installed automatically whenever you hit **Queue Prompt**.
-3. **Baking Favorite Nodes Into Docker:** Volume-installed nodes are instant to iterate with; once your node stack stabilizes, run `comfyui-remote nodes export -o worker/custom_nodes.txt` and rebuild `worker/Dockerfile` for faster cold starts.
+2. **Local Dev Extensions (Uncommitted / Private Packs):** Place any in-development custom node folder (containing `__init__.py` or `pyproject.toml`) inside `./local_extensions/` (or set `COMFY_REMOTE_LOCAL_EXTENSIONS_DIR` in `.env`, colon-separated for multiple paths):
+   ```text
+   local_extensions/
+   └── comfyui-gnm-avatar/
+       ├── __init__.py       # or pyproject.toml
+       ├── requirements.txt  # optional
+       ├── install.py        # optional
+       └── web/              # optional frontend JS
+   ```
+   Each pack is zipped deterministically and fingerprinted with SHA-256 against `_meta/installed_nodes.json` (ignoring `.git/`, `__pycache__/`, `.venv/`, `node_modules/`, `*.pyc`, `.DS_Store`, and sidecars). After setup completes—or from the **RunPod Ready** status modal or `comfyui-remote nodes push`—you can upload and install missing or modified packs directly onto `/runpod-volume/runtime/`.
+3. **Opt-in Silent Auto-Install on Queue:** Set `COMFY_REMOTE_AUTO_INSTALL_MISSING_NODES=true` in `.env` (or `server.auto_install_missing_nodes: true` in YAML) if you want missing custom nodes to be resolved via Comfy Registry and installed automatically whenever you hit **Queue Prompt**.
+4. **Baking Favorite Nodes Into Docker:** Volume-installed nodes are instant to iterate with; once your node stack stabilizes, run `comfyui-remote nodes export -o worker/custom_nodes.txt` and rebuild `worker/Dockerfile` for faster cold starts.
 
-You can also trigger sync/introspection or inspect health over HTTP while the server is running:
+You can also trigger sync/introspection, check local extensions, or inspect health over HTTP while the server is running:
 - `GET /api/remote/status`
 - `POST /api/remote/sync`
 - `POST /api/remote/introspect`
+- `GET /api/remote/local-extensions`
+- `POST /api/remote/local-extensions/install`
+- `POST /api/remote/setup/reset-deployment`
+- `POST /api/remote/setup/endpoint/update-image`
 
 ---
 
@@ -200,10 +218,12 @@ pip install -e ".[dev,templates]"
 pytest -v
 ```
 
-The test suite covers:
+The test suite (53 tests) covers:
 - Configuration loading, defaults & S3 endpoint derivation (`tests/test_config.py`)
 - S3 pagination, error handling, & local volume storage (`tests/test_storage.py`)
-- Live model patching (V1/V3 schemas, ComfyUI 0.50+ loaders) & tar-slip extension bundle protection (`tests/test_metadata_sync.py`)
+- Live model patching (V1/V3 schemas, ComfyUI 0.50+ loaders), cache provenance (`source_binding.json`), selective cache clear, decoupled introspect timeout & tar-slip extension bundle protection (`tests/test_metadata_sync.py`)
+- Local dev extension discovery, deterministic zip hashing, escaping-symlink rejection, worker `archive_volume_key` extraction & E2E install/update detection (`tests/test_local_extensions.py`)
+- GHCR manifest digest checks, auto-pinning on create & in-place RunPod rolling updates (`tests/test_image_check.py`)
 - Direct-to-volume model downloads, HTTP `Range` `.part` resume, SSE progress & `window.__comfyDesktop2` bridge (`tests/test_model_downloader.py`)
 - User data, settings, workflows, path traversal & XSS defenses (`tests/test_user_data.py`)
 - Image/mask uploads, deduplication, S3 cache-miss `/view`, preview transcoding & channels (`tests/test_media.py`)
@@ -212,5 +232,5 @@ The test suite covers:
 - Serverless `worker/handler.py` streaming, binary previews, timeout interrupts & introspection (`tests/test_worker_handler.py`)
 - End-to-end integration with real `comfyui-frontend-package`, WebSockets, live previews, cold-start-aware execution timeout, output sync, restart persistence, cancellation, validation errors & CSRF protection (`tests/test_e2e_server.py`)
 - Custom node Manager v4 UI routes, live WS install logs, multi-worker revision hot-restarts, requirements filtering & opt-in auto-install (`tests/test_node_manager.py`)
-- 5-step Setup Checklist, RunPod Management API v2 dynamic catalog/provisioning, multi-GPU defaults, live GPU pool & timer editing, `.env` `0600` persistence & `setup_wizard.js` extension (`tests/test_setup_wizard.py`)
+- 5-step Setup Checklist, deployment drift detection & selective reset, RunPod Management API v2 dynamic catalog/provisioning, multi-GPU defaults, live GPU pool & timer editing, `.env` `0600` persistence & `setup_wizard.js` extension (`tests/test_setup_wizard.py`)
 - CLI commands (`tests/test_cli.py`)
